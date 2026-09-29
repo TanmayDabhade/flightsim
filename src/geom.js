@@ -100,15 +100,26 @@ export function airfoilSurface(stations, tc, map) {
  * Merge meshes under `root` that share a material into one mesh each (fewer draw calls).
  * deep: also bake nested groups (for static props such as parked aircraft); hidden objects are dropped.
  */
-export function mergeMeshes(root, { deep = false } = {}) {
+/**
+ * Merge meshes that share a material into one draw call. With `cell` (metres), meshes are also bucketed by
+ * where they sit in the root's frame, so a large site stays split into pieces the renderer can cull.
+ */
+export function mergeMeshes(root, { deep = false, cell = 0 } = {}) {
   root.updateMatrixWorld(true);
+  const _c = new THREE.Vector3();
   const inv = new THREE.Matrix4().copy(root.matrixWorld).invert(), buckets = new Map(), drop = [];
   const visit = (o, visible) => {
     for (const m of [...o.children]) {
       const vis = visible && m.visible;
       if (m.isMesh && !m.isInstancedMesh && !Array.isArray(m.material) && (deep || !m.children.length)) {
         if (!vis) { if (deep) drop.push(m); continue; }
-        const key = [m.material.uuid, Object.keys(m.geometry.attributes).sort().join(','), m.castShadow, m.receiveShadow, m.renderOrder].join('|');
+        let where = '';
+        if (cell) {
+          if (!m.geometry.boundingSphere) m.geometry.computeBoundingSphere();
+          const c = _c.copy(m.geometry.boundingSphere.center).applyMatrix4(m.matrixWorld).applyMatrix4(inv);
+          where = `${Math.floor(c.x / cell)},${Math.floor(c.z / cell)}`;
+        }
+        const key = [m.material.uuid, Object.keys(m.geometry.attributes).sort().join(','), m.castShadow, m.receiveShadow, m.renderOrder, where].join('|');
         if (!buckets.has(key)) buckets.set(key, []);
         buckets.get(key).push(m);
       } else if (deep && (m.isSprite || m.isPoints) && !vis) drop.push(m);

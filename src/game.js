@@ -1,8 +1,9 @@
 import * as THREE from 'three';
 import { toggleFullscreen } from './desktop.js';
-import { SITES, DECK_H } from './sites.js';
+import { SITES, DECK_H, WATER_Y } from './sites.js';
 import { buildJet } from './jet.js';
 import { setupEnvironment } from './environment.js';
+import { createHud } from './hud.js';
 import { routeTo, departure, standNear, hasStands } from './taxi.js';
 import { G, VR, ALPHA_STALL, stepSystems, stepAir, stepGround, toAir, toGround, setAttitude, thrustAcc } from './flight.js';
 import {
@@ -18,13 +19,15 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
 /* ---------- renderer & scene ---------- */
 const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 1.5));
+const MAX_RATIO = Math.min(devicePixelRatio || 1, 1.5);
+renderer.setPixelRatio(MAX_RATIO);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.physicallyCorrectLights = false;
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(60, 1, 0.3, 30000);
 const env = setupEnvironment(scene, renderer);
+const hud = createHud($('hudc'));
 
 const jet = buildJet();
 buildWorld(scene, renderer, jet);
@@ -321,7 +324,7 @@ function drawPlan(cv, s) {
 
 /* ---------- flow ---------- */
 function start() {
-  initAudio(); reset(); running = true; resumable = false;
+  initAudio(); reset(); hud.reset(); running = true; resumable = false;
   look3.free = false; look3.dist = CHASE_DIST; look3.headYaw = look3.headPitch = 0;
   $('radio').innerHTML = ''; $('report').classList.remove('show');
   if (S.atc === 'taxiOut') radio(`${S.site.name} Ground`, `${CALLSIGN}, taxi to runway ${S.dep.end.name} via the green lights, hold short.`);
@@ -484,6 +487,26 @@ function guidance() {
   const rw = s.kind === 'carrier' ? `land heading ${String(s.hdg).padStart(3, '0')}°` : `runways ${s.rws.map(r => r.name).join(', ')}`;
   return `Nearest: ${s.name} ${(d / 1000).toFixed(1)} km, ${side}. ${rw}.`;
 }
+/** Where the HUD steers: the runway (or deck) aim point when on final, else the nearest airfield or ship. */
+function navTarget() {
+  let fin = null;
+  for (const e of RUNWAY_ENDS) {
+    const f = endFrame(e, S.x, S.z), lfz = -Math.cos(S.yaw - e.frame.yaw);
+    if (lfz * e.dir < 0.7 || f.along < 0 || f.along > 12000 || Math.abs(f.cross) > 900) continue;
+    if (!fin || f.along < fin.f.along) fin = { e, f };
+  }
+  if (fin && !S.onGround) {
+    const { e } = fin, [x, z] = toWorld(e.frame, e.rw.x, e.aimZ);
+    return { x, y: e.h, z, label: e.carrier ? 'CVN' : `RWY ${e.name}`, glide: e.glide, final: true };
+  }
+  const [s] = nearestSite();
+  return { x: s.x, y: s.kind === 'carrier' ? DECK_H : 0, z: s.z, label: s.code, final: false };
+}
+function hudMode() {
+  if (S.onGround) return S.surf && (S.surf.type === 'runway' || S.surf.type === 'deck') && !S.td ? 'T/O' : 'TAXI';
+  if (!S.tookOff) return 'T/O';
+  return S.gear ? 'LDG' : 'NAV';
+}
 function taskText() {
   const surf = S.surf;
   if (S.phase === 'ground') {
@@ -550,7 +573,7 @@ function updateAudio() {
 
 /* ---------- HUD + map ---------- */
 const mapCv = $('map'), mctx = mapCv.getContext('2d');
-let lastTask = '', lastNote = '', lastWarn = '';
+let lastTask = '', lastNote = '', lastWarn = '', hudWarn = '';
 function drawMap() {
   const W = mapCv.width, c = W / 2;
   const R = S.onGround ? 1500 : 6000, s = c / R;
@@ -598,51 +621,74 @@ function drawMap() {
   mctx.strokeStyle = 'rgba(143,211,255,.5)'; mctx.lineWidth = 2;
   mctx.beginPath(); mctx.arc(c, c, c - 2, 0, Math.PI * 2); mctx.stroke();
 }
+// HUD text and classes are written only when they change, so the page does no style or layout work
+// on frames where nothing on the HUD moved.
+const hudText = new Map(), hudCls = new Map();
+function txt(id, v) { if (hudText.get(id) !== v) { hudText.set(id, v); $(id).textContent = v; } }
+function cls(id, name, on) { const k = id + '.' + name; if (hudCls.get(k) !== on) { hudCls.set(k, on); $(id).classList.toggle(name, on); } }
 function updateHUD() {
   const agl = S.alt - (S.surf ? S.surf.h : 0);
-  $('spd').textContent = Math.round(S.speed * 1.944);
-  $('alt').textContent = Math.round(Math.max(0, agl) * 3.281);
+  txt('spd', String(Math.round(S.speed * 1.944)));
+  txt('alt', String(Math.round(Math.max(0, agl) * 3.281)));
   const fpm = Math.round(S.vs * 196.85 / 10) * 10;
-  $('vs').textContent = `${fpm > 0 ? '+' : ''}${fpm} ft/min`;
-  $('thr').style.width = (S.throttle * 100).toFixed(0) + '%';
-  $('thrp').textContent = Math.round(S.throttle * 100) + '%';
+  txt('vs', `${fpm > 0 ? '+' : ''}${fpm} ft/min`);
+  const thr = Math.round(S.throttle * 100);
+  if (hudText.get('thr') !== thr) { hudText.set('thr', thr); $('thr').style.width = thr + '%'; }
+  txt('thrp', thr + '%');
   let hdg = Math.round(((-S.yaw / D2R) % 360 + 360) % 360); if (hdg === 0) hdg = 360;
-  $('hdg').textContent = String(hdg).padStart(3, '0') + '°';
+  txt('hdg', String(hdg).padStart(3, '0') + '°');
   const braking = k('Space') && S.onGround;
-  $('brk').textContent = braking ? 'Brakes on' : 'Brakes off';
-  $('brk').classList.toggle('on', braking);
-  $('gearTxt').textContent = S.gearPos > 0.97 ? 'Gear down' : S.gearPos < 0.03 ? 'Gear up' : 'Gear moving';
-  $('gearTxt').classList.toggle('on', S.gearPos > 0.03);
-  $('hookTxt').textContent = S.hookPos > 0.9 ? 'Hook down' : S.hookPos < 0.1 ? 'Hook up' : 'Hook moving';
-  $('hookTxt').classList.toggle('on', S.hookPos > 0.1);
-  $('gl').textContent = `${S.gload.toFixed(1)} G · AoA ${Math.round(S.alpha / D2R)}°`;
-  $('gl').classList.toggle('hot', S.gload > 7.5 || S.alpha > ALPHA_STALL * 0.9);
-  $('bank').textContent = `Bank ${Math.round(Math.abs(S.roll) / D2R)}° ${Math.abs(S.roll) < 0.02 ? '' : S.roll > 0 ? 'R' : 'L'}`;
+  txt('brk', braking ? 'Brakes on' : 'Brakes off');
+  cls('brk', 'on', braking);
+  txt('gearTxt', S.gearPos > 0.97 ? 'Gear down' : S.gearPos < 0.03 ? 'Gear up' : 'Gear moving');
+  cls('gearTxt', 'on', S.gearPos > 0.03);
+  txt('hookTxt', S.hookPos > 0.9 ? 'Hook down' : S.hookPos < 0.1 ? 'Hook up' : 'Hook moving');
+  cls('hookTxt', 'on', S.hookPos > 0.1);
+  txt('gAoa', `${S.gload.toFixed(1)} G · AoA ${Math.round(S.alpha / D2R)}°`);
+  cls('gAoa', 'hot', S.gload > 7.5 || S.alpha > ALPHA_STALL * 0.9);
+  txt('bank', `Bank ${Math.round(Math.abs(S.roll) / D2R)}° ${Math.abs(S.roll) < 0.02 ? '' : S.roll > 0 ? 'R' : 'L'}`);
   const t = running ? taskText() : '';
   if (t !== lastTask) { $('task').textContent = t; lastTask = t; }
   const note = running ? guidance() : '';
   if (note !== lastNote) { $('mapnote').textContent = note; lastNote = note; }
-  let w = '';
+  let w = ''; hudWarn = '';
   if (running && S.phase === 'air') {
     const terr = terrainHeight(S.x + -Math.sin(S.yaw) * S.speed * 6, S.z + -Math.cos(S.yaw) * S.speed * 6);
     const [ns, nd] = nearestSite();
-    if (S.alpha > ALPHA_STALL * 0.92 || S.speed < 42) w = 'Stall. Push the nose down (↑) and add throttle.';
-    else if (terr > S.surf.h + 25 && S.alt < terr + 60) w = 'Terrain ahead. Pull up.';
-    else if (agl < 200 && Math.abs(S.roll) > 100 * D2R) w = 'Inverted and low. Roll upright.';
-    else if (S.gload > 8.5) w = 'Over-G. Ease off the stick.';
-    else if (S.tookOff && !S.gear && agl < 180 && S.vs < 0) w = 'Gear up. Press G to lower it.';
-    else if (S.tookOff && ns.kind === 'carrier' && nd < 3000 && !S.hook && agl < 400) w = 'Hook up. Press H to lower it.';
-    else if (agl < 60 && S.vs < -7) w = 'Sinking fast. Pull up.';
-    else if (agl < 40 && Math.abs(S.roll) > 20 * D2R) w = 'Level the wings.';
+    if (S.alpha > ALPHA_STALL * 0.92 || S.speed < 42) [w, hudWarn] = ['Stall. Push the nose down (↑) and add throttle.', 'STALL'];
+    else if (terr > S.surf.h + 25 && S.alt < terr + 60) [w, hudWarn] = ['Terrain ahead. Pull up.', 'PULL UP'];
+    else if (agl < 200 && Math.abs(S.roll) > 100 * D2R) [w, hudWarn] = ['Inverted and low. Roll upright.', 'ROLL'];
+    else if (S.gload > 8.5) [w, hudWarn] = ['Over-G. Ease off the stick.', 'OVER-G'];
+    else if (S.tookOff && !S.gear && agl < 180 && S.vs < 0) [w, hudWarn] = ['Gear up. Press G to lower it.', 'GEAR'];
+    else if (S.tookOff && ns.kind === 'carrier' && nd < 3000 && !S.hook && agl < 400) [w, hudWarn] = ['Hook up. Press H to lower it.', 'HOOK'];
+    else if (agl < 60 && S.vs < -7) [w, hudWarn] = ['Sinking fast. Pull up.', 'SINK RATE'];
+    else if (agl < 40 && Math.abs(S.roll) > 20 * D2R) [w, hudWarn] = ['Level the wings.', 'WINGS'];
     else if (Math.hypot(S.x, S.z - 2500) > WORLD_LIMIT) w = 'Too far out. Turn back toward the airfields.';
   } else if (running && S.onGround && S.surf.type !== 'runway' && S.surf.type !== 'deck' && S.speed > 16) w = 'Taxi slower, under 30 kt.';
-  else if (running && S.phase === 'rollout' && S.surf.type === 'deck' && !S.trap) w = 'Bolter. Full power, go around.';
+  else if (running && S.phase === 'rollout' && S.surf.type === 'deck' && !S.trap) [w, hudWarn] = ['Bolter. Full power, go around.', 'BOLTER'];
   if (!w && S.noticeT > 0) w = S.notice;
   if (w !== lastWarn) { $('warn').textContent = w; $('warn').classList.toggle('show', !!w); lastWarn = w; }
   drawMap();
 }
 
 /* ---------- render ---------- */
+// Adaptive resolution: if frames run long for a couple of seconds, render fewer pixels (down to 60% of the
+// normal resolution); when there's headroom again, step back up. The HUD is HTML and stays sharp either way.
+const res = { ratio: MAX_RATIO, avg: 1 / 60, calm: 0, cool: 0 };
+function adaptResolution(rawDt) {
+  if (rawDt <= 0 || rawDt > 0.25) return;                    // tab switches and hitches aren't the renderer's fault
+  res.avg += (rawDt - res.avg) * 0.05;
+  res.cool -= rawDt;
+  if (res.cool > 0) return;
+  const min = Math.max(0.6, MAX_RATIO * 0.6);
+  if (res.avg > 1 / 45 && res.ratio > min) { res.ratio = Math.max(min, res.ratio - 0.1); res.calm = 0; res.cool = 2; }
+  else if (res.avg < 1 / 57) {
+    res.calm += rawDt;
+    if (res.calm > 6 && res.ratio < MAX_RATIO) { res.ratio = Math.min(MAX_RATIO, res.ratio + 0.1); res.calm = 0; res.cool = 2; }
+    else return;
+  } else { res.calm = 0; return; }
+  renderer.setPixelRatio(res.ratio); resize();
+}
 function resize() {
   const w = innerWidth, h = innerHeight;
   renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix();
@@ -650,6 +696,7 @@ function resize() {
 addEventListener('resize', resize); resize();
 
 const tmp = new THREE.Vector3(), look = new THREE.Vector3(), target = new THREE.Vector3();
+const camOff = new THREE.Vector3();   // camera position relative to the jet, as of the last frame
 const camUp = new THREE.Vector3(0, 1, 0), worldUp = new THREE.Vector3(0, 1, 0);
 const headQ = new THREE.Quaternion(), headE = new THREE.Euler();
 
@@ -716,7 +763,8 @@ gl.addEventListener('dblclick', () => {
 });
 let last = performance.now(), orbit = 0.6, clock = 0;
 function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000); last = now; clock += dt;
+  const raw = (now - last) / 1000, dt = clamp(raw, 0, 0.05); last = now; clock += dt;   // the first rAF timestamp can predate `last`
+  adaptResolution(raw);
   if (running) update(dt);
 
   plane.position.set(S.x, S.alt + GEAR, S.z);
@@ -734,29 +782,31 @@ function frame(now) {
     camInit = true; fov = carrier ? 55 : 42;
   } else if (camMode === 0 && look3.free) {
     // free orbit around the jet: angles are relative to its heading, so the view turns with it
+    // (the offset from the jet is what's eased, not the world position, so speed never stretches the distance)
     const a = chase.heading + look3.yaw, p = look3.pitch, d = look3.dist;
-    tmp.set(Math.sin(a) * Math.cos(p), Math.sin(p), Math.cos(a) * Math.cos(p)).multiplyScalar(d).add(plane.position);
-    tmp.y = Math.max(tmp.y, surfaceAt(tmp.x, tmp.z).h + 1.5);
-    camera.position.lerp(tmp, 1 - Math.exp(-dt * 14));
+    tmp.set(Math.sin(a) * Math.cos(p), Math.sin(p), Math.cos(a) * Math.cos(p)).multiplyScalar(d);
+    camOff.lerp(tmp, 1 - Math.exp(-dt * 14));
+    camera.position.copy(plane.position).add(camOff);
+    camera.position.y = Math.max(camera.position.y, surfaceAt(camera.position.x, camera.position.z).h + 1.5);
     camUp.lerp(worldUp, 1 - Math.exp(-dt * 5)).normalize();
     camera.up.copy(camUp);
     look.copy(plane.position); look.y += 1;
     camera.lookAt(look);
   } else if (camMode === 0) {
-    // locked chase: the camera keeps a level horizon and trails the flight path with a little lag,
-    // so the scenery holds still while the jet rolls, pitches and slides around in the frame
-    const back = look3.dist + S.speed * 0.03, g = chase.climb;
+    // locked chase: a fixed following distance, whatever the speed or throttle. The camera keeps a level
+    // horizon and only its direction (the eased flight path) lags, so the jet rolls, pitches and slides
+    // around in the frame without ever drifting further back.
+    const g = chase.climb;
     tmp.set(Math.sin(chase.heading) * Math.cos(g), -Math.sin(g), Math.cos(chase.heading) * Math.cos(g))
-      .multiplyScalar(back).add(plane.position);
+      .multiplyScalar(look3.dist).add(plane.position);
     tmp.y += 4.2;
     tmp.y = Math.max(tmp.y, surfaceAt(tmp.x, tmp.z).h + 1.8);
-    if (camInit) { camera.position.copy(tmp); camUp.copy(worldUp); camInit = false; }
-    else camera.position.lerp(tmp, 1 - Math.exp(-dt * 5));
+    camera.position.copy(tmp);
+    if (camInit) { camUp.copy(worldUp); camInit = false; }
     camUp.lerp(worldUp, 1 - Math.exp(-dt * 5)).normalize();
     look.copy(plane.position); look.y += 1.2;
     camera.up.copy(camUp);
     camera.lookAt(look);
-    fov = 60 + clamp((S.speed - 60) * 0.08, 0, 8);
   } else {
     // cockpit: drag to turn your head, double-click to look ahead again
     if (!look3.free) { look3.headYaw *= Math.exp(-dt * 6); look3.headPitch *= Math.exp(-dt * 6); }
@@ -764,9 +814,22 @@ function frame(now) {
     camera.position.copy(tmp);
     headQ.setFromEuler(headE.set(look3.headPitch, look3.headYaw, 0, 'YXZ'));
     camera.quaternion.copy(plane.quaternion).multiply(headQ);
-    fov = 68;
+    fov = 60;
   }
-  if (Math.abs(camera.fov - fov) > 0.01) { camera.fov += (fov - camera.fov) * Math.min(1, dt * 3); camera.updateProjectionMatrix(); }
+  camOff.copy(camera.position).sub(plane.position);
+  // Near plane as far out as the view allows: depth precision scales with it, and a close near plane makes
+  // paint, taxiways and the coastline flicker against what's under them at a distance.
+  const camAgl = camera.position.y - Math.max(WATER_Y, terrainHeight(camera.position.x, camera.position.z));
+  const near = camMode === 1 && !menuOpen() ? 0.3 : clamp(Math.min(camAgl * 0.25, look3.dist * 0.3), 1, 6);
+  let proj = Math.abs(camera.near - near) > 0.05;
+  if (proj) camera.near = near;
+  if (Math.abs(camera.fov - fov) > 0.01) { camera.fov += (fov - camera.fov) * Math.min(1, dt * 3); proj = true; }
+  if (proj) camera.updateProjectionMatrix();
+
+  const cockpit = camMode === 1 && !menuOpen() && !cardOpen() && running;
+  if (cockpit !== document.body.classList.contains('cockpit')) document.body.classList.toggle('cockpit', cockpit);
+  if (cockpit && live()) hud.draw(camera, S, { agl: S.alt - (S.surf ? S.surf.h : 0), mode: hudMode(), target: navTarget(), warn: hudWarn, brake: k('Space') && S.onGround });
+  else hud.clear();
 
   target.set(S.x, S.alt, S.z);
   env.update(camera, target, dt);

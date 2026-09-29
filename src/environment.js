@@ -126,14 +126,22 @@ export function setupEnvironment(scene, renderer) {
     new THREE.MeshStandardMaterial({ color: new THREE.Color(0x0e3a50).convertSRGBToLinear(), roughness: 0.08, metalness: 0,
       normalMap: normals, normalScale: new THREE.Vector2(0.45, 0.45), envMapIntensity: 1.1 }));
   water.rotation.x = -Math.PI / 2; water.position.y = WATER_Y; water.receiveShadow = true;
+  water.renderOrder = 1;          // after the land, so the depth test skips the sea everywhere it is hidden
   scene.add(water);
 
+  // Shadow-map centre snapped to whole texels in the light's frame, so shadows don't crawl as the jet moves.
+  const lightRot = new THREE.Matrix4().lookAt(SUN_DIR, new THREE.Vector3(), new THREE.Vector3(0, 1, 0));
+  const lightInv = lightRot.clone().invert(), texel = (sun.shadow.camera.right - sun.shadow.camera.left) / sun.shadow.mapSize.x;
+  const snapped = new THREE.Vector3();
   return {
     sun,
     update(camera, target, dt) {
       sky.position.copy(camera.position);
-      sun.position.copy(target).addScaledVector(SUN_DIR, 500);
-      sun.target.position.copy(target);
+      snapped.copy(target).applyMatrix4(lightInv);
+      snapped.x = Math.round(snapped.x / texel) * texel; snapped.y = Math.round(snapped.y / texel) * texel;
+      snapped.applyMatrix4(lightRot);
+      sun.position.copy(snapped).addScaledVector(SUN_DIR, 500);
+      sun.target.position.copy(snapped);
       flare.position.copy(camera.position).addScaledVector(SUN_DIR, 20000);
       normals.offset.x += dt * 0.0035; normals.offset.y += dt * 0.0021;
     },
