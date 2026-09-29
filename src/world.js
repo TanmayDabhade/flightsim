@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { SITES, DECK_H, WATER_Y } from './sites.js';
 import { RUNWAY_ENDS, OBSTACLES, inRect, inPoly, segDist, toLocal, toWorld, endFrame } from './layout.js';
-import { terrainHeight, buildTerrain, coastZ } from './terrain.js';
+import { terrainHeight, buildTerrain, coastZ, updateTrees } from './terrain.js';
 import { buildAirport, updateAirports, papiSets } from './airport.js';
 import { buildCarrier } from './carrier.js';
 import { glowTexture } from './environment.js';
@@ -56,13 +56,14 @@ export function buildWorld(scene, renderer, jet) {
     g.position.set(s.x, 0, s.z); g.rotation.y = s.yaw;
     if (s.kind === 'carrier') carrierApi = buildCarrier(g, s, jet);
     else buildAirport(g, s, renderer, jet);
-    mergeMeshes(g);
+    mergeMeshes(g, { cell: 400 });
     scene.add(g); siteGroups.set(s.id, g);
   }
 }
 
 export function updateWorld(dt, time, x, z) {
   updateAirports(time, x, z);
+  updateTrees(x, z);
   if (carrierApi) carrierApi.update(dt);
 }
 

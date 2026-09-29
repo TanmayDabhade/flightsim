@@ -173,9 +173,25 @@ export function buildTerrain(scene, renderer) {
         vec3 dB = texture2D( detailMap, vUv * ${(S / 190).toFixed(1)} ).rgb;
         diffuseColor.rgb *= 1.0 + ( dA - 0.5 ) * 1.1 + ( dB - 0.5 ) * 0.8;`);
   };
-  const mesh = new THREE.Mesh(geo, mat);
-  mesh.receiveShadow = true;
-  scene.add(mesh);
+  // One mesh per tile, all sharing the same vertex buffers, so tiles behind the camera are culled.
+  const TILES = 8, per = SEG / TILES, idx = geo.index.array;
+  for (let tr = 0; tr < TILES; tr++) for (let tc = 0; tc < TILES; tc++) {
+    const ids = [], box = new THREE.Box3();
+    for (let r = tr * per; r < (tr + 1) * per; r++) for (let c = tc * per; c < (tc + 1) * per; c++) {
+      const q = (r * SEG + c) * 6;                                 // PlaneGeometry writes 6 indices per grid cell
+      for (let k = 0; k < 6; k++) ids.push(idx[q + k]);
+    }
+    for (let r = tr * per; r <= (tr + 1) * per; r++) for (let c = tc * per; c <= (tc + 1) * per; c++) {
+      const i = r * V + c; box.expandByPoint(new THREE.Vector3(pos.getX(i), H[i], pos.getZ(i)));
+    }
+    const tile = new THREE.BufferGeometry();
+    for (const [name, attr] of Object.entries(geo.attributes)) tile.setAttribute(name, attr);
+    tile.setIndex(ids);
+    tile.boundingBox = box; tile.boundingSphere = box.getBoundingSphere(new THREE.Sphere());
+    const mesh = new THREE.Mesh(tile, mat);
+    mesh.receiveShadow = true;
+    scene.add(mesh);
+  }
 
   buildTrees(scene, flatAt, R);
   buildVillages(scene, villages, R);
@@ -201,12 +217,27 @@ function broadleaf() {
     coloured(new THREE.IcosahedronGeometry(r, 0).translate(x, y, z), 0x4a6a34));
   return mergeBufferGeometries([trunk, ...crown].map(p => p.index ? p.toNonIndexed() : p));
 }
+// Distant stand-ins: one cone, or one crown, in the same colours.
+function coniferFar() { return coloured(new THREE.ConeGeometry(3.0, 11, 5, 1, true).translate(0, 6.5, 0), 0x2f4a2c); }
+function broadleafFar() { return coloured(new THREE.IcosahedronGeometry(4.2, 0).translate(0, 7.4, 0), 0x4a6a34); }
+
+// Trees are binned into square cells, each with a full-detail and a low-poly instanced mesh sharing one set of
+// instance buffers. Every frame a cell shows one of the two (or neither) by distance, and cells outside the
+// view are frustum-culled, so only a few hundred thousand triangles of forest are drawn, not 1.6 million.
+const TREE_CELL = 1500, TREE_NEAR = 2200, TREE_FAR = 7500;
+const treeCells = [];
+export function updateTrees(x, z) {
+  for (const c of treeCells) {
+    const d = Math.max(0, Math.hypot(c.x - x, c.z - z) - c.r);
+    c.near.visible = d < TREE_NEAR; c.far.visible = d >= TREE_NEAR && d < TREE_FAR;
+  }
+}
 function buildTrees(scene, flatAt, R) {
-  const kinds = [{ geo: conifer(), n: 9000 }, { geo: broadleaf(), n: 7000 }];
+  const kinds = [{ geo: conifer(), far: coniferFar(), n: 9000 }, { geo: broadleaf(), far: broadleafFar(), n: 7000 }];
   const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, flatShading: true });
   const d = new THREE.Object3D(), col = new THREE.Color();
   kinds.forEach((k, ki) => {
-    const mesh = new THREE.InstancedMesh(k.geo, mat, k.n);
+    const mesh = { setMatrixAt(i, m) { this.m[i] = m.clone(); }, setColorAt(i, c) { this.c[i] = c.clone(); }, m: [], c: [] };
     let n = 0, tries = 0;
     while (n < k.n && tries++ < k.n * 30) {
       const x = (R() - 0.5) * 22000, z = (R() - 0.5) * 20000 - 1000;
@@ -223,8 +254,33 @@ function buildTrees(scene, flatAt, R) {
       mesh.setColorAt(n, col.setHSL(0.25 + R() * 0.07, 0.35 + R() * 0.25, 0.75 + R() * 0.35));
       n++;
     }
-    mesh.count = n; scene.add(mesh);
+    const cells = new Map(), p = new THREE.Vector3();
+    for (let i = 0; i < n; i++) {
+      p.setFromMatrixPosition(mesh.m[i]);
+      const key = `${Math.floor(p.x / TREE_CELL)},${Math.floor(p.z / TREE_CELL)}`;
+      if (!cells.has(key)) cells.set(key, []);
+      cells.get(key).push(i);
+    }
+    for (const list of cells.values()) {
+      const box = new THREE.Box3();
+      list.forEach(i => box.expandByPoint(p.setFromMatrixPosition(mesh.m[i])));
+      box.max.y += 20; box.expandByScalar(8);
+      const sphere = box.getBoundingSphere(new THREE.Sphere());
+      // geometries share the tree's vertex buffers; only the culling bounds are per cell
+      const view = src => {
+        const g = new THREE.BufferGeometry();
+        for (const [name, attr] of Object.entries(src.attributes)) g.setAttribute(name, attr);
+        g.boundingBox = box; g.boundingSphere = sphere; return g;
+      };
+      const near = new THREE.InstancedMesh(view(k.geo), mat, list.length), far = new THREE.InstancedMesh(view(k.far), mat, list.length);
+      list.forEach((i, j) => { near.setMatrixAt(j, mesh.m[i]); near.setColorAt(j, mesh.c[i]); });
+      far.instanceMatrix = near.instanceMatrix; far.instanceColor = near.instanceColor;
+      near.frustumCulled = far.frustumCulled = true;           // r128 turns this off for instanced meshes
+      scene.add(near, far);
+      treeCells.push({ x: sphere.center.x, z: sphere.center.z, r: sphere.radius, near, far });
+    }
   });
+  updateTrees(0, 0);
 }
 
 /* ---------- villages ---------- */

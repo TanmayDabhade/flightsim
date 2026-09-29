@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { toggleFullscreen } from './desktop.js';
-import { SITES, DECK_H } from './sites.js';
+import { SITES, DECK_H, WATER_Y } from './sites.js';
 import { buildJet } from './jet.js';
 import { setupEnvironment } from './environment.js';
 import { routeTo, departure, standNear, hasStands } from './taxi.js';
@@ -18,7 +18,8 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
 /* ---------- renderer & scene ---------- */
 const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 1.5));
+const MAX_RATIO = Math.min(devicePixelRatio || 1, 1.5);
+renderer.setPixelRatio(MAX_RATIO);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.physicallyCorrectLights = false;
@@ -598,26 +599,32 @@ function drawMap() {
   mctx.strokeStyle = 'rgba(143,211,255,.5)'; mctx.lineWidth = 2;
   mctx.beginPath(); mctx.arc(c, c, c - 2, 0, Math.PI * 2); mctx.stroke();
 }
+// HUD text and classes are written only when they change, so the page does no style or layout work
+// on frames where nothing on the HUD moved.
+const hudText = new Map(), hudCls = new Map();
+function txt(id, v) { if (hudText.get(id) !== v) { hudText.set(id, v); $(id).textContent = v; } }
+function cls(id, name, on) { const k = id + '.' + name; if (hudCls.get(k) !== on) { hudCls.set(k, on); $(id).classList.toggle(name, on); } }
 function updateHUD() {
   const agl = S.alt - (S.surf ? S.surf.h : 0);
-  $('spd').textContent = Math.round(S.speed * 1.944);
-  $('alt').textContent = Math.round(Math.max(0, agl) * 3.281);
+  txt('spd', String(Math.round(S.speed * 1.944)));
+  txt('alt', String(Math.round(Math.max(0, agl) * 3.281)));
   const fpm = Math.round(S.vs * 196.85 / 10) * 10;
-  $('vs').textContent = `${fpm > 0 ? '+' : ''}${fpm} ft/min`;
-  $('thr').style.width = (S.throttle * 100).toFixed(0) + '%';
-  $('thrp').textContent = Math.round(S.throttle * 100) + '%';
+  txt('vs', `${fpm > 0 ? '+' : ''}${fpm} ft/min`);
+  const thr = Math.round(S.throttle * 100);
+  if (hudText.get('thr') !== thr) { hudText.set('thr', thr); $('thr').style.width = thr + '%'; }
+  txt('thrp', thr + '%');
   let hdg = Math.round(((-S.yaw / D2R) % 360 + 360) % 360); if (hdg === 0) hdg = 360;
-  $('hdg').textContent = String(hdg).padStart(3, '0') + '°';
+  txt('hdg', String(hdg).padStart(3, '0') + '°');
   const braking = k('Space') && S.onGround;
-  $('brk').textContent = braking ? 'Brakes on' : 'Brakes off';
-  $('brk').classList.toggle('on', braking);
-  $('gearTxt').textContent = S.gearPos > 0.97 ? 'Gear down' : S.gearPos < 0.03 ? 'Gear up' : 'Gear moving';
-  $('gearTxt').classList.toggle('on', S.gearPos > 0.03);
-  $('hookTxt').textContent = S.hookPos > 0.9 ? 'Hook down' : S.hookPos < 0.1 ? 'Hook up' : 'Hook moving';
-  $('hookTxt').classList.toggle('on', S.hookPos > 0.1);
-  $('gl').textContent = `${S.gload.toFixed(1)} G · AoA ${Math.round(S.alpha / D2R)}°`;
-  $('gl').classList.toggle('hot', S.gload > 7.5 || S.alpha > ALPHA_STALL * 0.9);
-  $('bank').textContent = `Bank ${Math.round(Math.abs(S.roll) / D2R)}° ${Math.abs(S.roll) < 0.02 ? '' : S.roll > 0 ? 'R' : 'L'}`;
+  txt('brk', braking ? 'Brakes on' : 'Brakes off');
+  cls('brk', 'on', braking);
+  txt('gearTxt', S.gearPos > 0.97 ? 'Gear down' : S.gearPos < 0.03 ? 'Gear up' : 'Gear moving');
+  cls('gearTxt', 'on', S.gearPos > 0.03);
+  txt('hookTxt', S.hookPos > 0.9 ? 'Hook down' : S.hookPos < 0.1 ? 'Hook up' : 'Hook moving');
+  cls('hookTxt', 'on', S.hookPos > 0.1);
+  txt('gAoa', `${S.gload.toFixed(1)} G · AoA ${Math.round(S.alpha / D2R)}°`);
+  cls('gAoa', 'hot', S.gload > 7.5 || S.alpha > ALPHA_STALL * 0.9);
+  txt('bank', `Bank ${Math.round(Math.abs(S.roll) / D2R)}° ${Math.abs(S.roll) < 0.02 ? '' : S.roll > 0 ? 'R' : 'L'}`);
   const t = running ? taskText() : '';
   if (t !== lastTask) { $('task').textContent = t; lastTask = t; }
   const note = running ? guidance() : '';
@@ -643,6 +650,23 @@ function updateHUD() {
 }
 
 /* ---------- render ---------- */
+// Adaptive resolution: if frames run long for a couple of seconds, render fewer pixels (down to 60% of the
+// normal resolution); when there's headroom again, step back up. The HUD is HTML and stays sharp either way.
+const res = { ratio: MAX_RATIO, avg: 1 / 60, calm: 0, cool: 0 };
+function adaptResolution(rawDt) {
+  if (rawDt <= 0 || rawDt > 0.25) return;                    // tab switches and hitches aren't the renderer's fault
+  res.avg += (rawDt - res.avg) * 0.05;
+  res.cool -= rawDt;
+  if (res.cool > 0) return;
+  const min = Math.max(0.6, MAX_RATIO * 0.6);
+  if (res.avg > 1 / 45 && res.ratio > min) { res.ratio = Math.max(min, res.ratio - 0.1); res.calm = 0; res.cool = 2; }
+  else if (res.avg < 1 / 57) {
+    res.calm += rawDt;
+    if (res.calm > 6 && res.ratio < MAX_RATIO) { res.ratio = Math.min(MAX_RATIO, res.ratio + 0.1); res.calm = 0; res.cool = 2; }
+    else return;
+  } else { res.calm = 0; return; }
+  renderer.setPixelRatio(res.ratio); resize();
+}
 function resize() {
   const w = innerWidth, h = innerHeight;
   renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix();
@@ -717,7 +741,8 @@ gl.addEventListener('dblclick', () => {
 });
 let last = performance.now(), orbit = 0.6, clock = 0;
 function frame(now) {
-  const dt = clamp((now - last) / 1000, 0, 0.05); last = now; clock += dt;   // the first rAF timestamp can predate `last`
+  const raw = (now - last) / 1000, dt = clamp(raw, 0, 0.05); last = now; clock += dt;   // the first rAF timestamp can predate `last`
+  adaptResolution(raw);
   if (running) update(dt);
 
   plane.position.set(S.x, S.alt + GEAR, S.z);
@@ -770,7 +795,14 @@ function frame(now) {
     fov = 68;
   }
   camOff.copy(camera.position).sub(plane.position);
-  if (Math.abs(camera.fov - fov) > 0.01) { camera.fov += (fov - camera.fov) * Math.min(1, dt * 3); camera.updateProjectionMatrix(); }
+  // Near plane as far out as the view allows: depth precision scales with it, and a close near plane makes
+  // paint, taxiways and the coastline flicker against what's under them at a distance.
+  const camAgl = camera.position.y - Math.max(WATER_Y, terrainHeight(camera.position.x, camera.position.z));
+  const near = camMode === 1 && !menuOpen() ? 0.3 : clamp(Math.min(camAgl * 0.25, look3.dist * 0.3), 1, 6);
+  let proj = Math.abs(camera.near - near) > 0.05;
+  if (proj) camera.near = near;
+  if (Math.abs(camera.fov - fov) > 0.01) { camera.fov += (fov - camera.fov) * Math.min(1, dt * 3); proj = true; }
+  if (proj) camera.updateProjectionMatrix();
 
   target.set(S.x, S.alt, S.z);
   env.update(camera, target, dt);
