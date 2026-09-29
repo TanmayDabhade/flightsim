@@ -145,15 +145,22 @@ export function buildJet() {
   const wingMap = side => (s, z, t) => new THREE.Vector3(side * s, 0.02 - (s - 0.95) * 0.05 + t, z);
   const WA = { s: 0.95, le: -0.8, chord: 4.4 }, WB = { s: 3.4, le: 0.39, chord: 2.98 }, WF = { s: 6.2, le: 1.76, chord: 1.6 };
   const wingAt = s => ({ s, ...(s <= WB.s ? lerpSt(WA, WB, (s - WA.s) / (WB.s - WA.s)) : lerpSt(WB, WF, (s - WB.s) / (WF.s - WB.s))) });
-  const AIL = { s1: 3.7, s2: 5.85, c: 0.55 };
+  const AIL = { s1: 3.7, s2: 5.85, c: 0.55 }, FLAP = { s1: 1.3, s2: 3.6, c: 0.78 };   // aileron outboard, flap inboard
   const cut = s => { const w = wingAt(s); return { s, le: w.le, chord: w.chord - AIL.c }; };
-  const wingSt = [WA, WB, wingAt(AIL.s1 - 0.01), cut(AIL.s1), cut(AIL.s2), wingAt(AIL.s2 + 0.01), WF];
+  const cutF = s => { const w = wingAt(s); return { s, le: w.le, chord: w.chord - FLAP.c }; };
+  const wingSt = [WA, wingAt(FLAP.s1 - 0.01), cutF(FLAP.s1), cutF(WB.s), cutF(FLAP.s2), wingAt(FLAP.s2 + 0.01),
+    wingAt(AIL.s1 - 0.01), cut(AIL.s1), cut(AIL.s2), wingAt(AIL.s2 + 0.01), WF];
   const wingUV = g => { g.attributes.uv.array.forEach((v, i, a) => { a[i] = v * 2; }); return g; };
   const ailerons = [-1, 1].map(side => {
     put(wingUV(airfoilSurface(wingSt, 0.05, wingMap(side))), M.skinFlat);
     const st = [AIL.s1 + 0.005, AIL.s2 - 0.005].map(s => { const w = wingAt(s); return { s, le: w.le + w.chord - AIL.c + 0.02, chord: AIL.c - 0.02 }; });
     const geo = airfoilSurface(st, 0.11, wingMap(side));
     return hinged(plane, geo, wingMap(side)(st[0].s, st[0].le, 0), wingMap(side)(st[1].s, st[1].le, 0), M.skinFlat, 'x');
+  });
+  // trailing-edge flaps on the same kind of hinge; positive rotation drops the trailing edge on both sides
+  const flaps = [-1, 1].map(side => {
+    const st = [FLAP.s1 + 0.005, FLAP.s2 - 0.005].map(s => { const w = wingAt(s); return { s, le: w.le + w.chord - FLAP.c + 0.02, chord: FLAP.c - 0.02 }; });
+    return hinged(plane, airfoilSurface(st, 0.1, wingMap(side)), wingMap(side)(st[0].s, st[0].le, 0), wingMap(side)(st[1].s, st[1].le, 0), M.skinFlat, 'x');
   });
 
   /* wingtip rails and missiles */
@@ -327,7 +334,7 @@ export function buildJet() {
   const api = {
     plane, gear, canopy, pilot,
     /** Animate control surfaces, flames and lights. */
-    update(dt, { throttle = 0, elev = 0, ail = 0, rud = 0, gearPos = 1, hookPos = 0, live = true } = {}) {
+    update(dt, { throttle = 0, elev = 0, ail = 0, rud = 0, gearPos = 1, hookPos = 0, flap = 0, live = true } = {}) {
       t += dt;
       // stabilators: pitch plus differential for roll; ailerons; rudders (surface angles follow the eased inputs)
       stabs[0].rotation.x = -elev * 0.3 + ail * 0.15;
@@ -335,6 +342,7 @@ export function buildJet() {
       ailerons[0].rotation.x = ail * 0.38;              // left aileron down for a right roll
       ailerons[1].rotation.x = -ail * 0.38;             // right aileron up
       rudders.forEach(r => { r.rotation.x = rud * 0.45; });
+      flaps.forEach(f => { f.rotation.x = flap * Math.PI / 180; });   // trailing-edge flap, degrees
       hook.rotation.x = -0.38 + hookPos * 0.52;
       gear.visible = gearPos > 0.03;
       gear.scale.y = 0.04 + 0.96 * gearPos;

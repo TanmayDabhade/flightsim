@@ -230,7 +230,8 @@ export function createHud(canvas) {
     /* ---------- bottom corners: master mode and systems (left), steering (right) ---------- */
     const bl = pb(-WIN.az + 1.5, WIN.bottom + 2), br = pb(WIN.az - 1.5, WIN.bottom + 2);
     if (bl) {
-      const sys = [S.gearPos > 0.97 ? 'GEAR' : S.gearPos > 0.03 ? 'GEAR ↕' : '', S.hookPos > 0.9 ? 'HOOK' : '', info.brake ? 'BRK' : ''].filter(Boolean).join('  ');
+      const flap = S.flapSched ? 'FLAP SCHED' : S.flapSel === 1 ? 'FLAP H' : S.flapSel === 2 ? 'FLAP F' : '';
+      const sys = [S.gearPos > 0.97 ? 'GEAR' : S.gearPos > 0.03 ? 'GEAR ↕' : '', flap, S.hookPos > 0.9 ? 'HOOK' : '', info.brake ? 'BRK' : ''].filter(Boolean).join('  ');
       text(info.mode, [bl[0], bl[1] - 36], { size: 16, align: 'left', weight: 700 });
       text(`THR ${Math.round(S.throttle * 100)}${S.throttle > 0.9 ? ' AB' : ''}`, [bl[0], bl[1] - 18], { size: 15, align: 'left' });
       text(sys, bl, { size: 15, align: 'left' });

@@ -61,7 +61,7 @@ function panelFace() {
   // left: landing gear, flaps, lights
   sub(-0.395, 0.19, 0.12, 0.3); label('LDG GEAR', -0.395, 0.325, 13);
   ['L', 'N', 'R'].forEach((s, i) => label(s, -0.43 + i * 0.035, 0.265, 11));
-  label('FLAPS', -0.395, 0.07, 12); label('AUTO  HALF  FULL', -0.395, 0.05, 10, '#b9c0c6');
+  label('FLAPS', -0.395, 0.118, 12); label('AUTO  HALF  FULL', -0.395, 0.05, 10, '#b9c0c6');
   // right: standby instruments and the hook
   sub(0.395, 0.19, 0.12, 0.3); label('STBY', 0.395, 0.325, 13); label('HOOK', 0.395, 0.07, 12);
   // caution lights across the top
@@ -156,7 +156,7 @@ function drawENG(g, W, st) {                                       // right DDI:
   drawText(g, `FUEL ${st.fuel.toFixed(1)}K LB   ${ab ? 'AB' : th > 0.02 ? 'MIL' : 'IDLE'}`, W / 2, 178, 14);
   const gear = S.gearPos > 0.97 ? 'DOWN' : S.gearPos < 0.03 ? 'UP' : 'TRANSIT';
   drawText(g, `GEAR ${gear}   HOOK ${S.hookPos > 0.9 ? 'DN' : 'UP'}`, W / 2, 204, 14, 'center', S.gearPos > 0.03 && S.gearPos < 0.97 ? '#ffcc33' : GREEN);
-  drawText(g, `FLAPS ${S.gear ? 'HALF' : 'AUTO'}   BRK ${st.brake ? 'ON' : 'OFF'}`, W / 2, 228, 14);
+  drawText(g, `FLAPS ${['AUTO', 'HALF', 'FULL'][S.flapSel]} ${Math.round(S.tef)}°   BRK ${st.brake ? 'ON' : 'OFF'}`, W / 2, 228, 14, 'center', S.flapSched ? '#ffcc33' : GREEN);
 }
 function drawMAP(g, W, st) {                                       // centre display: the moving map from the HUD
   g.fillStyle = '#020403'; g.fillRect(0, 0, W, W);
@@ -264,6 +264,11 @@ export function buildCockpit(scene) {
   const wheel = put(new THREE.CylinderGeometry(0.02, 0.02, 0.014, 20), M.toggle, 0, 0.09, 0.03, gearPivot); wheel.rotation.x = Math.PI / 2;
   const lampGeo = new THREE.PlaneGeometry(0.022, 0.016);
   const gearLamps = [0, 1, 2].map(i => put(lampGeo, new THREE.MeshBasicMaterial({ color: 0x0c1a0c, toneMapped: false }), -0.43 + i * 0.035, 0.29, 0.003, panel));
+  // flap switch: a toggle that leans toward AUTO, HALF or FULL on the legend under it
+  const flapPivot = new THREE.Group(); flapPivot.position.set(-0.395, 0.093, 0.004); panel.add(flapPivot);
+  put(new THREE.CylinderGeometry(0.009, 0.009, 0.006, 16), M.metal, 0, 0, 0, flapPivot).rotation.x = Math.PI / 2;
+  const flapLever = new THREE.Group(); flapPivot.add(flapLever);
+  limb(V(0, 0, 0.003), V(0, -0.028, 0.016), 0.0035, M.toggle, flapLever);
   // hook handle
   const hookPivot = new THREE.Group(); hookPivot.position.set(0.395, 0.1, 0.01); panel.add(hookPivot);
   box(0.03, 0.012, 0.012, M.metal, 0, 0, 0.02, hookPivot);
@@ -373,6 +378,7 @@ export function buildCockpit(scene) {
       pedals[0].position.z = -4.78 + S.rud * 0.04; pedals[1].position.z = -4.78 - S.rud * 0.04;
       gearPivot.rotation.x = (1 - S.gearPos) * 0.9;
       hookPivot.rotation.z = S.hookPos * -0.6;
+      flapLever.rotation.z += ([-0.75, 0, 0.75][S.flapSel] - flapLever.rotation.z) * Math.min(1, dt * 20);
       const transit = S.gearPos > 0.03 && S.gearPos < 0.97;
       gearLamps.forEach(l => l.material.color.setHex(S.gearPos > 0.97 ? 0x3cff5a : transit ? 0xff3322 : 0x0c1a0c));
       caution.material.color.setHex(st.warn && (performance.now() % 700) < 450 ? 0xffb020 : 0x1e1606);

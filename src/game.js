@@ -8,7 +8,7 @@ import { buildCockpit, EYE } from './cockpit.js';
 import { createEfb } from './efb.js';
 import { buildPlan, departureFix, sequence } from './plan.js';
 import { routeTo, departure, standNear, hasStands } from './taxi.js';
-import { G, VR, ALPHA_STALL, stepSystems, stepAir, stepGround, toAir, toGround, setAttitude, thrustAcc } from './flight.js';
+import { G, ALPHA_STALL, FLAP_NAMES, rotateSpeed, stepSystems, stepAir, stepGround, toAir, toGround, setAttitude, thrustAcc } from './flight.js';
 import {
   GEAR, RUNWAY_ENDS, PAVED_TYPES, buildWorld, surfaceAt, terrainHeight, obstacleAt, deckLanding, coastZ,
   toWorld, toLocal, endFrame, updateLandingAids, updateWorld, showRoute,
@@ -56,6 +56,7 @@ function reset() {
     q: new THREE.Quaternion(), v: new THREE.Vector3(), w: new THREE.Vector3(), elev: 0, ail: 0, rud: 0, alpha: 0, beta: 0, gload: 1,
     onGround: true, phase: 'ground', tookOff: false, td: null, trap: 0, time: 0,
     gear: true, gearPos: 1, hook: false, hookPos: 0, notice: '', noticeT: 0,
+    flapSel: 1, tef: 30, lef: 12, flapSched: false,      // take-off flaps: HALF
     atc: 'none', cleared: false, dep: null, stand: null, route: null, routeSite: null, incursion: false, landings: 0, fuel: 10.8, plan: null,
     site, start: st, cat: st.cat !== undefined ? { ...site.cats[st.cat], state: 'ready', t: 0 } : null });
   setAttitude(S, S.yaw, 0, 0);
@@ -183,7 +184,7 @@ function spotOnCatapult(site) {
   S.site = site;
   const st = site.starts.catapult, [x, z] = toWorld(site, st.x, st.z);
   Object.assign(S, { x, z, alt: DECK_H, speed: 0, throttle: 0, trap: 0, phase: 'ground', tookOff: false, atc: 'cat',
-    cat: { ...site.cats[st.cat], state: 'ready', t: 0 }, hook: false });
+    cat: { ...site.cats[st.cat], state: 'ready', t: 0 }, hook: false, flapSel: 1 });           // launch with flaps HALF
   setAttitude(S, site.yaw + st.yaw, 0, 0);
   newPlan(site);
   camInit = true;
@@ -229,6 +230,10 @@ addEventListener('keydown', e => {
     else S.gear = !S.gear;
   }
   else if (e.code === 'KeyH' && running && live()) S.hook = !S.hook;
+  else if (e.code === 'KeyV' && running && live()) {        // flap switch: AUTO -> HALF -> FULL -> AUTO
+    S.flapSel = (S.flapSel + 1) % 3;
+    notice(`Flaps ${FLAP_NAMES[S.flapSel]}${S.flapSel && S.speed > 250 / 1.944 ? ' (too fast: AUTO until below 250 kt)' : ''}`);
+  }
   else if (e.code === 'KeyT' && running && live()) towerCall();
   else if (e.code === 'KeyB' && running) efb.toggle();
   else if (e.code === 'BracketLeft' || e.code === 'BracketRight') setSens(settings.sens + (e.code === 'BracketRight' ? 0.1 : -0.1), true);
@@ -580,14 +585,15 @@ function taskText() {
     if (S.atc === 'none' && surf.type !== 'runway') return 'Press T to call the tower for taxi instructions.';
     if (surf.type !== 'runway' && surf.type !== 'deck') return `Cleared for takeoff. Taxi onto runway ${S.dep ? S.dep.end.name : ''} and line up.`;
     if (!alignedWith(surf.site)) return 'Turn onto the runway and line up with the centerline.';
-    if (S.throttle < 0.95 && S.speed < VR) return 'Full throttle: hold E or Shift.';
-    if (S.speed < VR) return `Rolling. At ${Math.round(VR * 1.944)} kt, pull back with S or ↓.`;
+    const vr = rotateSpeed(S);
+    if (S.throttle < 0.95 && S.speed < vr) return 'Full throttle: hold E or Shift.';
+    if (S.speed < vr) return `Rolling. At ${Math.round(vr * 1.944)} kt, pull back with S or ↓.`;
     return 'Pull back (S or ↓) to lift off.';
   }
-  if (S.phase === 'air' && !S.tookOff) return S.gear ? 'Climb above 300 ft and raise the gear with G.' : 'Climb above 300 ft.';
+  if (S.phase === 'air' && !S.tookOff) return S.gear ? 'Climb above 300 ft and raise the gear with G.' : S.flapSel ? 'Flaps to AUTO with V before 250 kt.' : 'Climb above 300 ft.';
   if (S.phase === 'air') {
     const [ns] = nearestSite();
-    if (ns.kind === 'carrier') return `Carrier trap: ${S.gear ? '' : 'gear down (G), '}${S.hook ? '' : 'hook down (H), '}fly the ball and catch a wire.`;
+    if (ns.kind === 'carrier') return `Carrier trap: ${S.gear ? '' : 'gear down (G), '}${S.flapSel === 2 ? '' : 'flaps FULL (V), '}${S.hook ? '' : 'hook down (H), '}fly the ball and catch a wire.`;
     return S.gear ? 'Line up with any runway, or the carrier, and land.' : 'Pick a runway or the carrier, lower the gear with G, and land.';
   }
   if (S.phase === 'rollout') {
@@ -699,6 +705,8 @@ function updateHUD() {
   cls('gearTxt', 'on', S.gearPos > 0.03);
   txt('hookTxt', S.hookPos > 0.9 ? 'Hook down' : S.hookPos < 0.1 ? 'Hook up' : 'Hook moving');
   cls('hookTxt', 'on', S.hookPos > 0.1);
+  txt('flapTxt', `Flaps ${FLAP_NAMES[S.flapSel]}`);
+  cls('flapTxt', 'on', S.flapSel > 0);
   txt('gAoa', `${S.gload.toFixed(1)} G · AoA ${Math.round(S.alpha / D2R)}°`);
   cls('gAoa', 'hot', S.gload > 7.5 || S.alpha > ALPHA_STALL * 0.9);
   txt('bank', `Bank ${Math.round(Math.abs(S.roll) / D2R)}° ${Math.abs(S.roll) < 0.02 ? '' : S.roll > 0 ? 'R' : 'L'}`);
@@ -710,7 +718,7 @@ function updateHUD() {
   if (running && S.phase === 'air') {
     const terr = terrainHeight(S.x + -Math.sin(S.yaw) * S.speed * 6, S.z + -Math.cos(S.yaw) * S.speed * 6);
     const [ns, nd] = nearestSite();
-    if (S.alpha > ALPHA_STALL * 0.92 || S.speed < 42) [w, hudWarn] = ['Stall. Push the nose down (↑) and add throttle.', 'STALL'];
+    if (S.alpha > ALPHA_STALL * 0.92 || S.speed < 42 - S.tef * 0.1) [w, hudWarn] = ['Stall. Push the nose down (↑) and add throttle.', 'STALL'];
     else if (terr > S.surf.h + 25 && S.alt < terr + 60) [w, hudWarn] = ['Terrain ahead. Pull up.', 'PULL UP'];
     else if (agl < 200 && Math.abs(S.roll) > 100 * D2R) [w, hudWarn] = ['Inverted and low. Roll upright.', 'ROLL'];
     else if (S.gload > 8.5) [w, hudWarn] = ['Over-G. Ease off the stick.', 'OVER-G'];
@@ -719,6 +727,7 @@ function updateHUD() {
     else if (agl < 60 && S.vs < -7) [w, hudWarn] = ['Sinking fast. Pull up.', 'SINK RATE'];
     else if (agl < 40 && Math.abs(S.roll) > 20 * D2R) [w, hudWarn] = ['Level the wings.', 'WINGS'];
     else if (Math.hypot(S.x, S.z - 2500) > WORLD_LIMIT) w = 'Too far out. Turn back toward the airfields.';
+    else if (S.flapSched) [w, hudWarn] = ['Flaps blown back to AUTO above 250 kt. Set AUTO with V, or slow down.', 'FLAP SCHED'];
   } else if (running && S.onGround && S.surf.type !== 'runway' && S.surf.type !== 'deck' && S.speed > 16) w = 'Taxi slower, under 30 kt.';
   else if (running && S.phase === 'rollout' && S.surf.type === 'deck' && !S.trap) [w, hudWarn] = ['Bolter. Full power, go around.', 'BOLTER'];
   if (!w && S.noticeT > 0) w = S.notice;
@@ -846,7 +855,7 @@ function frame(now) {
 
   plane.position.set(S.x, S.alt + GEAR, S.z);
   plane.quaternion.copy(S.q);
-  jet.update(dt, { throttle: S.throttle, elev: clamp(S.elev, -1, 1), ail: clamp(S.ail, -1, 1), rud: clamp(S.rud, -1, 1), gearPos: S.gearPos, hookPos: S.hookPos, live: live() && running });
+  jet.update(dt, { throttle: S.throttle, elev: clamp(S.elev, -1, 1), ail: clamp(S.ail, -1, 1), rud: clamp(S.rud, -1, 1), gearPos: S.gearPos, hookPos: S.hookPos, flap: S.tef, live: live() && running });
 
   updateChase(dt);
   let fov = 60;
