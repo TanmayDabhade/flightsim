@@ -2,8 +2,9 @@ import * as THREE from 'three';
 import { toggleFullscreen } from './desktop.js';
 import { SITES, DECK_H, WATER_Y } from './sites.js';
 import { buildJet } from './jet.js';
-import { setupEnvironment } from './environment.js';
+import { setupEnvironment, SUN_DIR } from './environment.js';
 import { createHud } from './hud.js';
+import { buildCockpit, EYE } from './cockpit.js';
 import { routeTo, departure, standNear, hasStands } from './taxi.js';
 import { G, VR, ALPHA_STALL, stepSystems, stepAir, stepGround, toAir, toGround, setAttitude, thrustAcc } from './flight.js';
 import {
@@ -28,6 +29,11 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(60, 1, 0.3, 30000);
 const env = setupEnvironment(scene, renderer);
 const hud = createHud($('hudc'));
+// The cockpit is a scene of its own, drawn after the world over a cleared depth buffer with a 2 cm near plane.
+const pitScene = new THREE.Scene(), pitCam = new THREE.PerspectiveCamera(60, 1, 0.02, 20);
+const cockpit = buildCockpit(pitScene);
+pitScene.environment = scene.environment; cockpit.setSun(SUN_DIR);
+renderer.autoClear = false;
 
 const jet = buildJet();
 buildWorld(scene, renderer, jet);
@@ -719,7 +725,8 @@ function updateChase(dt) {
 
 /* ---------- mouse camera: drag to look around, wheel to zoom, double-click to lock behind the jet ---------- */
 const CHASE_DIST = 22;
-const look3 = { free: false, yaw: 0, pitch: 0.2, dist: CHASE_DIST, headYaw: 0, headPitch: 0, drag: null };
+const PIT_FOV = 60;
+const look3 = { free: false, yaw: 0, pitch: 0.2, dist: CHASE_DIST, headYaw: 0, headPitch: 0, drag: null, pitFov: PIT_FOV };
 const gl = $('gl');
 const flying = () => !menuOpen() && !cardOpen();
 gl.addEventListener('pointerdown', e => {
@@ -753,14 +760,35 @@ const endDrag = e => { if (look3.drag) { look3.drag = null; gl.classList.remove(
 gl.addEventListener('pointerup', endDrag);
 gl.addEventListener('pointercancel', endDrag);
 gl.addEventListener('wheel', e => {
-  if (!flying() || camMode !== 0) return;
+  if (!flying()) return;
   e.preventDefault();
-  look3.dist = clamp(look3.dist * Math.exp(e.deltaY * 0.0012), 8, 250);
+  if (camMode === 0) look3.dist = clamp(look3.dist * Math.exp(e.deltaY * 0.0012), 8, 250);
+  else look3.pitFov = clamp(look3.pitFov * Math.exp(e.deltaY * 0.0008), 30, 85);   // cockpit: zoom in on the panel or out for the view
 }, { passive: false });
 gl.addEventListener('dblclick', () => {
   if (!flying()) return;
-  look3.free = false; look3.dist = CHASE_DIST;
+  look3.free = false; look3.dist = CHASE_DIST; look3.pitFov = PIT_FOV;
 });
+/* ---------- the pilot's head: turns on the neck, leans to look behind, sags under G, shakes in buffet ---------- */
+const NECK = new THREE.Vector3(0, -0.1, 0.09);                     // neck pivot, relative to the eye
+const head = { eye: new THREE.Vector3(), g: 0, shake: new THREE.Vector3() };
+function headPose(dt) {
+  const yaw = look3.headYaw, pitch = look3.headPitch;
+  // eye = neck + the neck-to-eye offset turned with the head
+  head.eye.copy(NECK).negate().applyQuaternion(headQ).add(NECK).add(EYE);
+  head.eye.x -= Math.sin(yaw) * 0.09 * Math.min(1, Math.abs(yaw) / 1.2);                 // lean toward the side you look to
+  head.eye.z -= Math.max(0, -pitch) * 0.08; head.eye.y -= Math.max(0, -pitch) * 0.03;  // lean forward to look down
+  const live = running && S.phase !== 'crashed';
+  const gTarget = live && !S.onGround ? clamp((S.gload - 1) * 0.011, -0.03, 0.07) : 0;
+  head.g += (gTarget - head.g) * Math.min(1, dt * 4);
+  head.eye.y -= head.g;
+  // buffet near the stall, and the runway rumbling through the wheels
+  const buffet = live ? (!S.onGround ? clamp((S.alpha / ALPHA_STALL - 0.8) * 5, 0, 1) * 0.006 : clamp(S.speed / 70, 0, 1) * 0.0018) : 0;
+  const t = clock * 31;
+  head.shake.set(Math.sin(t * 1.3) + Math.sin(t * 2.9), Math.sin(t * 1.7 + 1) + Math.sin(t * 3.7), 0).multiplyScalar(buffet);
+  head.eye.add(head.shake);
+  head.eye.y = Math.min(head.eye.y, 1.13);                          // the canopy is right above you
+}
 let last = performance.now(), orbit = 0.6, clock = 0;
 function frame(now) {
   const raw = (now - last) / 1000, dt = clamp(raw, 0, 0.05); last = now; clock += dt;   // the first rAF timestamp can predate `last`
@@ -808,34 +836,47 @@ function frame(now) {
     camera.up.copy(camUp);
     camera.lookAt(look);
   } else {
-    // cockpit: drag to turn your head, double-click to look ahead again
+    // cockpit: drag to turn your head, double-click to look ahead again, wheel to zoom
     if (!look3.free) { look3.headYaw *= Math.exp(-dt * 6); look3.headPitch *= Math.exp(-dt * 6); }
-    tmp.set(0, 1.06, -4.05).applyQuaternion(plane.quaternion).add(plane.position);
-    camera.position.copy(tmp);
     headQ.setFromEuler(headE.set(look3.headPitch, look3.headYaw, 0, 'YXZ'));
+    headPose(dt);
+    camera.position.copy(head.eye).applyQuaternion(plane.quaternion).add(plane.position);
     camera.quaternion.copy(plane.quaternion).multiply(headQ);
-    fov = 60;
+    fov = look3.pitFov;
   }
   camOff.copy(camera.position).sub(plane.position);
   // Near plane as far out as the view allows: depth precision scales with it, and a close near plane makes
   // paint, taxiways and the coastline flicker against what's under them at a distance.
   const camAgl = camera.position.y - Math.max(WATER_Y, terrainHeight(camera.position.x, camera.position.z));
-  const near = camMode === 1 && !menuOpen() ? 0.3 : clamp(Math.min(camAgl * 0.25, look3.dist * 0.3), 1, 6);
+  const near = camMode === 1 && !(menuOpen() && !resumable) ? 0.5 : clamp(Math.min(camAgl * 0.25, look3.dist * 0.3), 1, 6);
   let proj = Math.abs(camera.near - near) > 0.05;
   if (proj) camera.near = near;
   if (Math.abs(camera.fov - fov) > 0.01) { camera.fov += (fov - camera.fov) * Math.min(1, dt * 3); proj = true; }
   if (proj) camera.updateProjectionMatrix();
 
-  const cockpit = camMode === 1 && !menuOpen() && !cardOpen() && running;
-  if (cockpit !== document.body.classList.contains('cockpit')) document.body.classList.toggle('cockpit', cockpit);
-  if (cockpit && live()) hud.draw(camera, S, { agl: S.alt - (S.surf ? S.surf.h : 0), mode: hudMode(), target: navTarget(), warn: hudWarn, brake: k('Space') && S.onGround });
-  else hud.clear();
+  const inPit = camMode === 1 && !(menuOpen() && !resumable);       // the camera is in the seat
+  jet.pilot.visible = jet.canopy.visible = !inPit;
+  const nav = inPit ? navTarget() : null, brake = k('Space') && S.onGround;
+  if (inPit) cockpit.update(dt, { S, position: plane.position, warn: hudWarn, brake, map: mapCv, target: nav.label });
+  const cockpitHud = inPit && !menuOpen() && !cardOpen() && running;
+  if (cockpitHud !== document.body.classList.contains('cockpit')) document.body.classList.toggle('cockpit', cockpitHud);
+  if (cockpitHud && live()) {
+    const combiner = cockpit.combCorners.map(v => v.clone().applyMatrix4(cockpit.root.matrixWorld));
+    hud.draw(camera, S, { agl: S.alt - (S.surf ? S.surf.h : 0), mode: hudMode(), target: nav, warn: hudWarn, brake, combiner });
+  } else hud.clear();
 
   target.set(S.x, S.alt, S.z);
   env.update(camera, target, dt);
   updateWorld(dt, clock, S.x, S.z);
   updateLandingAids(S.x, S.z, S.alt); updateHUD(); updateAudio();
+  renderer.clear();
   renderer.render(scene, camera);
+  if (inPit) {
+    pitCam.position.copy(camera.position); pitCam.quaternion.copy(camera.quaternion);
+    if (pitCam.fov !== camera.fov || pitCam.aspect !== camera.aspect) { pitCam.fov = camera.fov; pitCam.aspect = camera.aspect; pitCam.updateProjectionMatrix(); }
+    renderer.clearDepth();
+    renderer.render(pitScene, pitCam);
+  }
   requestAnimationFrame(frame);
 }
 

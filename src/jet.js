@@ -247,12 +247,13 @@ export function buildJet() {
     const sill = new THREE.Mesh(new THREE.TorusGeometry(1, 0.03, 6, 48), M.frame);
     sill.rotation.x = Math.PI / 2; sill.scale.set(0.56, 1.6, 1); sill.position.set(0, 0.01, -1.6); canopy.add(sill);
   }
-  // cockpit: coaming, seat, pilot
-  put(new THREE.BoxGeometry(0.7, 0.1, 0.45), M.pit, 0, 0.76, -4.75, plane, false);
-  put(new THREE.BoxGeometry(0.5, 0.5, 0.25), M.pit, 0, 0.85, -3.55, plane, false);
-  put(new THREE.SphereGeometry(0.15, 16, 12), M.helmet, 0, 1.0, -3.85);
-  const visor = put(new THREE.SphereGeometry(0.152, 16, 12, -0.9, 1.8, 1.1, 0.8), M.visor, 0, 1.0, -3.85); visor.rotation.y = Math.PI;
-  put(new THREE.BoxGeometry(0.45, 0.35, 0.3), M.flight, 0, 0.75, -3.8);
+  // cockpit as seen from outside: coaming, seat, pilot (hidden in the cockpit view, which has its own interior)
+  const pilot = new THREE.Group(); plane.add(pilot);
+  put(new THREE.BoxGeometry(0.7, 0.1, 0.45), M.pit, 0, 0.76, -4.75, pilot, false);
+  put(new THREE.BoxGeometry(0.5, 0.5, 0.25), M.pit, 0, 0.85, -3.55, pilot, false);
+  put(new THREE.SphereGeometry(0.15, 16, 12), M.helmet, 0, 1.0, -3.85, pilot);
+  const visor = put(new THREE.SphereGeometry(0.152, 16, 12, -0.9, 1.8, 1.1, 0.8), M.visor, 0, 1.0, -3.85, pilot); visor.rotation.y = Math.PI;
+  put(new THREE.BoxGeometry(0.45, 0.35, 0.3), M.flight, 0, 0.75, -3.8, pilot);
 
   /* national insignia and markings */
   [-1, 1].forEach(side => {
@@ -324,7 +325,7 @@ export function buildJet() {
 
   let t = 0;
   const api = {
-    plane, gear, canopy,
+    plane, gear, canopy, pilot,
     /** Animate control surfaces, flames and lights. */
     update(dt, { throttle = 0, elev = 0, ail = 0, rud = 0, gearPos = 1, hookPos = 0, live = true } = {}) {
       t += dt;
