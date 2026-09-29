@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Circuit</title>
+<script type="module" src="/src/main.js"></script>
+</head>
+<body class="in-menu">
+<canvas id="gl" aria-label="3D flight view"></canvas>
+<div id="loading" class="loading">Building the world…</div>
+
+<div class="hud">
+  <header class="brief">
+    <h1>Circuit</h1>
+    <p id="task"></p>
+  </header>
+
+  <div class="tape left"><span class="k">Airspeed</span><b id="spd">0</b><span class="u">kt</span><span id="gl" class="vs">1.0 G · AoA 0°</span><span id="bank" class="vs sub">Bank 0°</span></div>
+  <div class="tape right"><span class="k">Altitude</span><b id="alt">0</b><span class="u">ft</span><span id="vs" class="vs">0 ft/min</span></div>
+
+  <div class="map"><canvas id="map" width="320" height="320" aria-label="Radar map, heading up"></canvas><p id="mapnote"></p></div>
+
+  <div id="warn" class="warn" role="alert"></div>
+  <div id="radio" class="radio" aria-live="polite"></div>
+  <div id="report" class="report" aria-live="polite"><b id="reportTitle"></b><span id="reportText"></span></div>
+
+  <div class="panel">
+    <div class="throttle">Throttle <span class="bar"><i id="thr"></i></span> <span id="thrp" class="num">0%</span></div>
+    <div class="hdg num"><small>Heading</small><span id="hdg">180°</span></div>
+    <div id="gearTxt" class="brk on">Gear down</div>
+    <div id="hookTxt" class="brk">Hook up</div>
+    <div id="sensTxt" class="brk">Stick 100%</div>
+    <div id="brk" class="brk">Brakes off</div>
+  </div>
+
+  <aside id="keys" class="keys">
+    <div><kbd>↓</kbd><kbd>S</kbd> nose up &nbsp; <kbd>↑</kbd><kbd>W</kbd> nose down <span class="dim">(elevators)</span></div>
+    <div><kbd>←</kbd><kbd>A</kbd> <kbd>→</kbd><kbd>D</kbd> roll <span class="dim">(ailerons)</span></div>
+    <div><kbd>Z</kbd> <kbd>X</kbd> yaw left / right <span class="dim">(rudder, steers on the ground)</span></div>
+    <div><kbd>E</kbd>/<kbd>Shift</kbd> throttle up &nbsp; <kbd>Q</kbd> down <span class="dim">(90%+ afterburner)</span></div>
+    <div><kbd>G</kbd> gear &nbsp; <kbd>H</kbd> tail hook &nbsp; <kbd>Space</kbd> brakes &nbsp; <kbd>C</kbd> camera</div>
+    <div><kbd>T</kbd> talk to tower / deck &nbsp; <kbd>[</kbd> <kbd>]</kbd> stick sensitivity &nbsp; hold <kbd>⌥</kbd> for fine control</div>
+    <div>Mouse: drag to look around &nbsp; wheel to zoom &nbsp; double-click to lock behind</div>
+    <div><kbd>R</kbd> restart &nbsp; <kbd>Esc</kbd> menu &nbsp; <kbd>M</kbd> sound &nbsp; <kbd>F</kbd> full screen &nbsp; <kbd>I</kbd> hide</div>
+  </aside>
+</div>
+
+<div id="menu" class="menu">
+  <div class="menu-head">
+    <h1>Circuit</h1>
+    <p>Choose a starting airfield. Take off, climb above 300&nbsp;ft, then land on any runway, or on the carrier.</p>
+  </div>
+  <div class="menu-sheet">
+    <div id="sites" class="sites" role="radiogroup" aria-label="Starting airfield"></div>
+    <div class="menu-foot">
+      <div class="start-pick">
+        <span class="lbl">Start</span>
+        <div class="seg" role="radiogroup" aria-label="Start position">
+          <button type="button" role="radio" data-start="parking"><span id="startLbl1">Parking</span> <kbd>P</kbd></button>
+          <button type="button" role="radio" data-start="runway">Runway <kbd>U</kbd></button>
+        </div>
+        <span id="startNote" class="note"></span>
+      </div>
+      <label class="sens-pick" title="How strongly the keys move the controls">
+        <span class="lbl">Stick</span>
+        <input id="sens" type="range" min="30" max="200" step="5" value="100" aria-label="Control sensitivity">
+        <span id="sensVal" class="num">100%</span>
+      </label>
+      <dl class="ctl">
+        <dt><kbd>↓</kbd><kbd>↑</kbd></dt><dd>Nose up / down</dd>
+        <dt><kbd>←</kbd><kbd>→</kbd></dt><dd>Roll</dd>
+        <dt><kbd>Z</kbd><kbd>X</kbd></dt><dd>Rudder</dd>
+        <dt><kbd>E</kbd><kbd>Q</kbd></dt><dd>Throttle</dd>
+        <dt><kbd>G</kbd><kbd>H</kbd></dt><dd>Gear / hook</dd>
+        <dt><kbd>Space</kbd></dt><dd>Brakes</dd>
+        <dt><kbd>T</kbd></dt><dd>Tower</dd>
+      </dl>
+      <div class="fly-box">
+        <span id="menuHint" class="note"></span>
+        <button id="fly" type="button" class="primary">Fly <kbd>↵</kbd></button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="card" class="card hidden">
+  <div class="inner">
+    <h2 id="cardTitle"></h2>
+    <p id="cardText"></p>
+    <div class="card-actions">
+      <button id="go" type="button" class="primary">Fly again</button>
+      <button id="change" type="button" class="secondary">Change airfield</button>
+    </div>
+  </div>
+</div>
+</body>
+</html>
