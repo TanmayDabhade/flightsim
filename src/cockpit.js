@@ -359,7 +359,7 @@ export function buildCockpit(scene) {
   scene.add(sun, sun.target, ambient);
 
   /* ---------- per frame ---------- */
-  let redraw = 0, fuel = 10.8;
+  let redraw = 0;
   const pads = { last: '' };
   return {
     root, combCorners,
@@ -376,11 +376,10 @@ export function buildCockpit(scene) {
       const transit = S.gearPos > 0.03 && S.gearPos < 0.97;
       gearLamps.forEach(l => l.material.color.setHex(S.gearPos > 0.97 ? 0x3cff5a : transit ? 0xff3322 : 0x0c1a0c));
       caution.material.color.setHex(st.warn && (performance.now() % 700) < 450 ? 0xffb020 : 0x1e1606);
-      fuel = Math.max(0.4, fuel - dt * (S.throttle * 0.004 + (S.throttle > 0.9 ? 0.02 : 0) + 0.0003));
       redraw -= dt;
       if (redraw > 0) return;
       redraw = 0.1;                                                      // displays refresh at 10 Hz
-      const d = { ...st, fuel };
+      const d = { ...st, fuel: S.fuel };
       drawADI(disp.lddi.g, 256, d); disp.lddi.t.needsUpdate = true;
       drawENG(disp.rddi.g, 256, d); disp.rddi.t.needsUpdate = true;
       drawMAP(disp.ampcd.g, 256, d); disp.ampcd.t.needsUpdate = true;
