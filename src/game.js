@@ -650,6 +650,7 @@ function resize() {
 addEventListener('resize', resize); resize();
 
 const tmp = new THREE.Vector3(), look = new THREE.Vector3(), target = new THREE.Vector3();
+const camOff = new THREE.Vector3();   // camera position relative to the jet, as of the last frame
 const camUp = new THREE.Vector3(0, 1, 0), worldUp = new THREE.Vector3(0, 1, 0);
 const headQ = new THREE.Quaternion(), headE = new THREE.Euler();
 
@@ -716,7 +717,7 @@ gl.addEventListener('dblclick', () => {
 });
 let last = performance.now(), orbit = 0.6, clock = 0;
 function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000); last = now; clock += dt;
+  const dt = clamp((now - last) / 1000, 0, 0.05); last = now; clock += dt;   // the first rAF timestamp can predate `last`
   if (running) update(dt);
 
   plane.position.set(S.x, S.alt + GEAR, S.z);
@@ -734,29 +735,31 @@ function frame(now) {
     camInit = true; fov = carrier ? 55 : 42;
   } else if (camMode === 0 && look3.free) {
     // free orbit around the jet: angles are relative to its heading, so the view turns with it
+    // (the offset from the jet is what's eased, not the world position, so speed never stretches the distance)
     const a = chase.heading + look3.yaw, p = look3.pitch, d = look3.dist;
-    tmp.set(Math.sin(a) * Math.cos(p), Math.sin(p), Math.cos(a) * Math.cos(p)).multiplyScalar(d).add(plane.position);
-    tmp.y = Math.max(tmp.y, surfaceAt(tmp.x, tmp.z).h + 1.5);
-    camera.position.lerp(tmp, 1 - Math.exp(-dt * 14));
+    tmp.set(Math.sin(a) * Math.cos(p), Math.sin(p), Math.cos(a) * Math.cos(p)).multiplyScalar(d);
+    camOff.lerp(tmp, 1 - Math.exp(-dt * 14));
+    camera.position.copy(plane.position).add(camOff);
+    camera.position.y = Math.max(camera.position.y, surfaceAt(camera.position.x, camera.position.z).h + 1.5);
     camUp.lerp(worldUp, 1 - Math.exp(-dt * 5)).normalize();
     camera.up.copy(camUp);
     look.copy(plane.position); look.y += 1;
     camera.lookAt(look);
   } else if (camMode === 0) {
-    // locked chase: the camera keeps a level horizon and trails the flight path with a little lag,
-    // so the scenery holds still while the jet rolls, pitches and slides around in the frame
-    const back = look3.dist + S.speed * 0.03, g = chase.climb;
+    // locked chase: a fixed following distance, whatever the speed or throttle. The camera keeps a level
+    // horizon and only its direction (the eased flight path) lags, so the jet rolls, pitches and slides
+    // around in the frame without ever drifting further back.
+    const g = chase.climb;
     tmp.set(Math.sin(chase.heading) * Math.cos(g), -Math.sin(g), Math.cos(chase.heading) * Math.cos(g))
-      .multiplyScalar(back).add(plane.position);
+      .multiplyScalar(look3.dist).add(plane.position);
     tmp.y += 4.2;
     tmp.y = Math.max(tmp.y, surfaceAt(tmp.x, tmp.z).h + 1.8);
-    if (camInit) { camera.position.copy(tmp); camUp.copy(worldUp); camInit = false; }
-    else camera.position.lerp(tmp, 1 - Math.exp(-dt * 5));
+    camera.position.copy(tmp);
+    if (camInit) { camUp.copy(worldUp); camInit = false; }
     camUp.lerp(worldUp, 1 - Math.exp(-dt * 5)).normalize();
     look.copy(plane.position); look.y += 1.2;
     camera.up.copy(camUp);
     camera.lookAt(look);
-    fov = 60 + clamp((S.speed - 60) * 0.08, 0, 8);
   } else {
     // cockpit: drag to turn your head, double-click to look ahead again
     if (!look3.free) { look3.headYaw *= Math.exp(-dt * 6); look3.headPitch *= Math.exp(-dt * 6); }
@@ -766,6 +769,7 @@ function frame(now) {
     camera.quaternion.copy(plane.quaternion).multiply(headQ);
     fov = 68;
   }
+  camOff.copy(camera.position).sub(plane.position);
   if (Math.abs(camera.fov - fov) > 0.01) { camera.fov += (fov - camera.fov) * Math.min(1, dt * 3); camera.updateProjectionMatrix(); }
 
   target.set(S.x, S.alt, S.z);
