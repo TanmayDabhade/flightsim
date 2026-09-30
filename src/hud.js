@@ -6,12 +6,12 @@ import * as THREE from 'three';
 
 const D2R = Math.PI / 180;
 const GREEN = '#7dff8c', HALO = 'rgba(0,24,8,0.45)';
-const WIN = { az: 17, top: 9, bottom: -14.5 };        // combiner field of view, degrees off the boresight (sits above the glare shield)
+export const WIN = { az: 17, top: 9, bottom: -14.5 };        // combiner field of view, degrees off the boresight (sits above the glare shield)
 const LADDER_TOP = WIN.top - 5.5;                    // the ladder stays clear of the heading tape
 const ON_SPEED = 7.5, BRACKET = 1.0;                 // approach angle of attack and the E-bracket's half height
 const LADDER_GAP = 2.4, LADDER_HALF = 7.5;           // ladder rung gap (centre) and half width, degrees
 
-const _q = new THREE.Quaternion(), _v = new THREE.Vector3(), _d = new THREE.Vector3();
+const _q = new THREE.Quaternion(), _v = new THREE.Vector3(), _d = new THREE.Vector3(), _c = new THREE.Vector3();
 const _F = new THREE.Vector3(), _U = new THREE.Vector3(), _R = new THREE.Vector3();
 
 export function createHud(canvas) {
@@ -66,7 +66,7 @@ export function createHud(canvas) {
 
   /**
    * Draw one frame. `S` is the flight state, `info` carries what the sim knows beyond the jet:
-   * { agl, mode, target: { x, y, z, label, glide?, final }, warn, brake }.
+   * { agl, mode, target: { x, y, z, label, glide?, final }, warn, brake, combiner?: [4 world points] }.
    */
   function draw(camera, S, info) {
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -79,7 +79,9 @@ export function createHud(canvas) {
     if (!pb(0, 0)) return;                                        // looking away from the combiner
 
     // combiner outline and clip
-    const corners = [pb(-WIN.az, WIN.top), pb(WIN.az, WIN.top), pb(WIN.az, WIN.bottom), pb(-WIN.az, WIN.bottom)];
+    // the combiner glass's real outline when the cockpit supplies it (so leaning moves it), else the nominal field
+    const corners = info.combiner ? info.combiner.map(p => proj(_c.copy(p).sub(camera.position)))
+      : [pb(-WIN.az, WIN.top), pb(WIN.az, WIN.top), pb(WIN.az, WIN.bottom), pb(-WIN.az, WIN.bottom)];
     if (corners.some(c => !c)) return;
     g.save();
     g.beginPath(); corners.forEach((c, i) => i ? g.lineTo(...c) : g.moveTo(...c)); g.closePath(); g.clip();
@@ -228,7 +230,8 @@ export function createHud(canvas) {
     /* ---------- bottom corners: master mode and systems (left), steering (right) ---------- */
     const bl = pb(-WIN.az + 1.5, WIN.bottom + 2), br = pb(WIN.az - 1.5, WIN.bottom + 2);
     if (bl) {
-      const sys = [S.gearPos > 0.97 ? 'GEAR' : S.gearPos > 0.03 ? 'GEAR ↕' : '', S.hookPos > 0.9 ? 'HOOK' : '', info.brake ? 'BRK' : ''].filter(Boolean).join('  ');
+      const flap = S.flapSched ? 'FLAP SCHED' : S.flapSel === 1 ? 'FLAP H' : S.flapSel === 2 ? 'FLAP F' : '';
+      const sys = [S.gearPos > 0.97 ? 'GEAR' : S.gearPos > 0.03 ? 'GEAR ↕' : '', flap, S.hookPos > 0.9 ? 'HOOK' : '', info.brake ? 'BRK' : ''].filter(Boolean).join('  ');
       text(info.mode, [bl[0], bl[1] - 36], { size: 16, align: 'left', weight: 700 });
       text(`THR ${Math.round(S.throttle * 100)}${S.throttle > 0.9 ? ' AB' : ''}`, [bl[0], bl[1] - 18], { size: 15, align: 'left' });
       text(sys, bl, { size: 15, align: 'left' });

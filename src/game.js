@@ -2,10 +2,13 @@ import * as THREE from 'three';
 import { toggleFullscreen } from './desktop.js';
 import { SITES, DECK_H, WATER_Y } from './sites.js';
 import { buildJet } from './jet.js';
-import { setupEnvironment } from './environment.js';
+import { setupEnvironment, SUN_DIR } from './environment.js';
 import { createHud } from './hud.js';
+import { buildCockpit, EYE } from './cockpit.js';
+import { createEfb } from './efb.js';
+import { buildPlan, departureFix, sequence } from './plan.js';
 import { routeTo, departure, standNear, hasStands } from './taxi.js';
-import { G, VR, ALPHA_STALL, stepSystems, stepAir, stepGround, toAir, toGround, setAttitude, thrustAcc } from './flight.js';
+import { G, ALPHA_STALL, FLAP_NAMES, rotateSpeed, stepSystems, stepAir, stepGround, toAir, toGround, setAttitude, thrustAcc } from './flight.js';
 import {
   GEAR, RUNWAY_ENDS, PAVED_TYPES, buildWorld, surfaceAt, terrainHeight, obstacleAt, deckLanding, coastZ,
   toWorld, toLocal, endFrame, updateLandingAids, updateWorld, showRoute,
@@ -28,6 +31,12 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(60, 1, 0.3, 30000);
 const env = setupEnvironment(scene, renderer);
 const hud = createHud($('hudc'));
+// The cockpit is a scene of its own, drawn after the world over a cleared depth buffer with a 2 cm near plane.
+const pitScene = new THREE.Scene(), pitCam = new THREE.PerspectiveCamera(60, 1, 0.02, 20);
+const cockpit = buildCockpit(pitScene);
+pitScene.environment = scene.environment; cockpit.setSun(SUN_DIR);
+renderer.autoClear = false;
+const efb = createEfb({ coastZ, drawPlan, onDest: setDest, onContact: () => { if (running && live()) towerCall(); } });
 
 const jet = buildJet();
 buildWorld(scene, renderer, jet);
@@ -47,7 +56,8 @@ function reset() {
     q: new THREE.Quaternion(), v: new THREE.Vector3(), w: new THREE.Vector3(), elev: 0, ail: 0, rud: 0, alpha: 0, beta: 0, gload: 1,
     onGround: true, phase: 'ground', tookOff: false, td: null, trap: 0, time: 0,
     gear: true, gearPos: 1, hook: false, hookPos: 0, notice: '', noticeT: 0,
-    atc: 'none', cleared: false, dep: null, stand: null, route: null, routeSite: null, incursion: false, landings: 0,
+    flapSel: 1, tef: 30, lef: 12, flapSched: false,      // take-off flaps: HALF
+    atc: 'none', cleared: false, dep: null, stand: null, route: null, routeSite: null, incursion: false, landings: 0, fuel: 10.8, plan: null,
     site, start: st, cat: st.cat !== undefined ? { ...site.cats[st.cat], state: 'ready', t: 0 } : null });
   setAttitude(S, S.yaw, 0, 0);
   S.surf = surfaceAt(x, z);
@@ -55,7 +65,21 @@ function reset() {
   if (site.kind === 'carrier') S.atc = 'cat';
   else if (st.route) taxiOut(site, false);
   else { S.dep = departure(site); S.atc = 'cleared'; S.cleared = true; }
+  newPlan(site);
   camInit = true;
+}
+
+/* ---------- flight plan: built on departure, flown by the HUD and map, edited on the EFB ---------- */
+let planDest = null;                                               // null: back to where we started
+function newPlan(origin) {
+  const depEnd = origin.kind === 'carrier' ? null : (S.dep && S.dep.site === origin ? S.dep.end : departure(origin).end);
+  S.plan = buildPlan({ origin, dest: planDest || origin, dep: departureFix(origin, depEnd), x: S.x, z: S.z });
+}
+function setDest(site) {
+  planDest = site;
+  if (S.onGround) newPlan(S.site);
+  else S.plan = buildPlan({ origin: S.plan ? S.plan.origin : S.site, dest: site, x: S.x, z: S.z });   // airborne: straight to the approach
+  notice(`Flight plan: ${S.plan.origin.code} to ${site.name}`);
 }
 
 const keys = new Set();
@@ -92,7 +116,9 @@ function readInput(dt) {
 
 /* ---------- tower, taxi routes and parking ---------- */
 const CALLSIGN = 'Circuit 1';
+const me = msg => efb.log(CALLSIGN, msg, S.time, true);          // our side of the conversation, for the EFB log
 function radio(from, msg) {
+  efb.log(from, msg, S.time);
   const box = $('radio'), line = document.createElement('div');
   line.innerHTML = '<b></b> <span></span>';
   line.querySelector('b').textContent = from + ':'; line.querySelector('span').textContent = msg;
@@ -111,6 +137,7 @@ function taxiOut(site, announce = true) {
   if (!pts) { radio('Tower', `${CALLSIGN}, unable to find you a route. Taxi to a taxiway and call again.`); return; }
   S.dep = dep; S.atc = 'taxiOut'; S.cleared = false; S.incursion = false;
   setRoute(site, pts);
+  newPlan(site);
   if (announce) radio(`${site.name} Tower`, `${CALLSIGN}, taxi to runway ${dep.end.name} via the green lights, hold short.`);
 }
 function inHoldZone() {
@@ -125,10 +152,19 @@ function airfieldHere() {
 function towerCall() {
   if (!S.onGround) {
     const [s] = nearestSite();
-    if (s.kind === 'carrier') radio('Paddles', `${CALLSIGN}, call the ball. Gear, hook${S.hook ? '' : ' (hook is up!)'}, and fly the meatball.`);
-    else radio(`${s.name} Tower`, `${CALLSIGN}, cleared to land, any runway. Wind calm.`);
+    if (s.kind === 'carrier') {
+      me(`${CALLSIGN}, Hornet ball, ${S.fuel.toFixed(1)}.`);
+      radio('Paddles', `${CALLSIGN}, roger ball. Gear, hook${S.hook ? '' : ' (hook is up!)'}, and fly the meatball.`);
+    } else {
+      me(`${s.name} Tower, ${CALLSIGN}, inbound, full stop.`);
+      const rwy = S.plan && S.plan.dest === s ? `runway ${S.plan.arr.name}` : 'any runway';
+      radio(`${s.name} Tower`, `${CALLSIGN}, cleared to land ${rwy}. Wind calm.`);
+    }
     return;
   }
+  if (S.surf.type === 'deck') me(`Deck, ${CALLSIGN}, ready for the cat.`);
+  else if (S.atc === 'taxiOut' && inHoldZone()) me(`Tower, ${CALLSIGN}, holding short runway ${S.dep.end.name}, ready for departure.`);
+  else if (!S.td) me(`Ground, ${CALLSIGN}, request taxi${planDest && planDest !== S.site ? `, IFR to ${planDest.name}` : ''}.`);
   if (S.surf.type === 'deck') {
     if (S.cat) return radio('Deck', `${CALLSIGN}, you're on the catapult. Full power when ready.`);
     if (S.speed > 0.5 || S.phase === 'rollout') return radio('Deck', `${CALLSIGN}, stop first, then we'll spot you on the cat.`);
@@ -148,8 +184,9 @@ function spotOnCatapult(site) {
   S.site = site;
   const st = site.starts.catapult, [x, z] = toWorld(site, st.x, st.z);
   Object.assign(S, { x, z, alt: DECK_H, speed: 0, throttle: 0, trap: 0, phase: 'ground', tookOff: false, atc: 'cat',
-    cat: { ...site.cats[st.cat], state: 'ready', t: 0 }, hook: false });
+    cat: { ...site.cats[st.cat], state: 'ready', t: 0 }, hook: false, flapSel: 1 });           // launch with flaps HALF
   setAttitude(S, site.yaw + st.yaw, 0, 0);
+  newPlan(site);
   camInit = true;
   radio('Deck', `${CALLSIGN}, spotted on cat 1. Hook up, full power to launch.`);
 }
@@ -159,6 +196,7 @@ function landed() {
   S.landings++; S.phase = 'ground'; S.tookOff = false; S.td = null;
   showReport('Landed', r.text);
   const site = S.surf.site;
+  if (S.plan && S.plan.dest === site) S.plan.active = S.plan.wps.length;   // arrived
   if (site && site.kind === 'carrier') {
     S.trap = 0; S.atc = 'deck'; S.site = site;
     radio('Deck', `${CALLSIGN}, nice trap. Call when you want the catapult.`);
@@ -192,7 +230,12 @@ addEventListener('keydown', e => {
     else S.gear = !S.gear;
   }
   else if (e.code === 'KeyH' && running && live()) S.hook = !S.hook;
+  else if (e.code === 'KeyV' && running && live()) {        // flap switch: AUTO -> HALF -> FULL -> AUTO
+    S.flapSel = (S.flapSel + 1) % 3;
+    notice(`Flaps ${FLAP_NAMES[S.flapSel]}${S.flapSel && S.speed > 250 / 1.944 ? ' (too fast: AUTO until below 250 kt)' : ''}`);
+  }
   else if (e.code === 'KeyT' && running && live()) towerCall();
+  else if (e.code === 'KeyB' && running) efb.toggle();
   else if (e.code === 'BracketLeft' || e.code === 'BracketRight') setSens(settings.sens + (e.code === 'BracketRight' ? 0.1 : -0.1), true);
   else if (e.code === 'Enter' && cardOpen()) start();
 });
@@ -238,7 +281,7 @@ function buildMenu() {
 }
 function dropResume() { resumable = false; $('menuHint').textContent = ''; }
 function select(i) {
-  if (SITES[i] !== sel.site) dropResume();
+  if (SITES[i] !== sel.site) { dropResume(); planDest = null; }
   sel.site = SITES[i];
   if (sel.site.kind !== 'carrier' && sel.start === 'catapult') sel.start = 'parking';
   syncMenu();
@@ -280,6 +323,7 @@ function menuKey(e) {
 const focusSel = () => document.querySelector('.site.on')?.focus();
 let resumable = false;
 function openMenu() {
+  efb.close();
   resumable = running && S.phase !== 'crashed' && S.phase !== 'done';
   running = false; keys.clear();
   $('card').classList.add('hidden');
@@ -326,7 +370,7 @@ function drawPlan(cv, s) {
 function start() {
   initAudio(); reset(); hud.reset(); running = true; resumable = false;
   look3.free = false; look3.dist = CHASE_DIST; look3.headYaw = look3.headPitch = 0;
-  $('radio').innerHTML = ''; $('report').classList.remove('show');
+  $('radio').innerHTML = ''; $('report').classList.remove('show'); efb.clearLog();
   if (S.atc === 'taxiOut') radio(`${S.site.name} Ground`, `${CALLSIGN}, taxi to runway ${S.dep.end.name} via the green lights, hold short.`);
   else if (S.atc === 'cleared') radio(`${S.site.name} Tower`, `${CALLSIGN}, runway ${S.dep.end.name}, cleared for takeoff.`);
   else if (S.atc === 'cat') radio('Deck', `${CALLSIGN}, on cat 1. Full power when ready.`);
@@ -390,6 +434,11 @@ const alignedWith = site => Math.abs(Math.sin(S.yaw - site.yaw)) < Math.sin(8 * 
 function update(dt) {
   if (!live()) return;
   S.time += dt;
+  S.fuel = Math.max(0.4, S.fuel - dt * (S.throttle * 0.004 + (S.throttle > 0.9 ? 0.02 : 0) + 0.0003));
+  if (S.plan && !S.onGround && sequence(S.plan, S.x, S.z)) {
+    const w = S.plan.wps[S.plan.active];
+    if (w) notice(`Next waypoint ${w.id}: ${w.alt.toLocaleString('en-US')} ft`);
+  }
   if (S.noticeT > 0) S.noticeT -= dt;
   stepSystems(S, readInput(dt), dt);
   const brake = k('Space');
@@ -480,6 +529,12 @@ function guidance() {
     return `${label}: ${vert}, ${lat}. ${(f.along / 1000).toFixed(1)} km to go.`;
   }
   if (S.onGround) return '';
+  const w = S.plan && S.plan.wps[S.plan.active];
+  if (w && w.kind !== 'rwy') {
+    const dx = w.x - S.x, dz = w.z - S.z, ang = Math.atan2(dx * rx + dz * rz, dx * fx + dz * fz) / D2R;
+    const side = Math.abs(ang) < 8 ? 'straight ahead' : `${Math.round(Math.abs(ang))}° ${ang > 0 ? 'right' : 'left'}`;
+    return `Next ${w.id}: ${(Math.hypot(dx, dz) / 1000).toFixed(1)} km, ${side}, at ${w.alt.toLocaleString('en-US')} ft.`;
+  }
   const [s, d] = nearestSite();
   const dx = s.x - S.x, dz = s.z - S.z;
   const ang = Math.atan2(dx * rx + dz * rz, dx * fx + dz * fz) / D2R;
@@ -495,10 +550,14 @@ function navTarget() {
     if (lfz * e.dir < 0.7 || f.along < 0 || f.along > 12000 || Math.abs(f.cross) > 900) continue;
     if (!fin || f.along < fin.f.along) fin = { e, f };
   }
+  // with a plan, only its own arrival runway counts as final, and only from the final approach fix on
+  const w = S.plan && S.plan.wps[S.plan.active];
+  if (fin && w && !(fin.e === S.plan.arr && (w.kind === 'faf' || w.kind === 'rwy'))) fin = null;
   if (fin && !S.onGround) {
     const { e } = fin, [x, z] = toWorld(e.frame, e.rw.x, e.aimZ);
     return { x, y: e.h, z, label: e.carrier ? 'CVN' : `RWY ${e.name}`, glide: e.glide, final: true };
   }
+  if (w) return { x: w.x, y: w.alt / 3.281, z: w.z, label: w.id, final: false };
   const [s] = nearestSite();
   return { x: s.x, y: s.kind === 'carrier' ? DECK_H : 0, z: s.z, label: s.code, final: false };
 }
@@ -526,14 +585,15 @@ function taskText() {
     if (S.atc === 'none' && surf.type !== 'runway') return 'Press T to call the tower for taxi instructions.';
     if (surf.type !== 'runway' && surf.type !== 'deck') return `Cleared for takeoff. Taxi onto runway ${S.dep ? S.dep.end.name : ''} and line up.`;
     if (!alignedWith(surf.site)) return 'Turn onto the runway and line up with the centerline.';
-    if (S.throttle < 0.95 && S.speed < VR) return 'Full throttle: hold E or Shift.';
-    if (S.speed < VR) return `Rolling. At ${Math.round(VR * 1.944)} kt, pull back with S or ↓.`;
+    const vr = rotateSpeed(S);
+    if (S.throttle < 0.95 && S.speed < vr) return 'Full throttle: hold E or Shift.';
+    if (S.speed < vr) return `Rolling. At ${Math.round(vr * 1.944)} kt, pull back with S or ↓.`;
     return 'Pull back (S or ↓) to lift off.';
   }
-  if (S.phase === 'air' && !S.tookOff) return S.gear ? 'Climb above 300 ft and raise the gear with G.' : 'Climb above 300 ft.';
+  if (S.phase === 'air' && !S.tookOff) return S.gear ? 'Climb above 300 ft and raise the gear with G.' : S.flapSel ? 'Flaps to AUTO with V before 250 kt.' : 'Climb above 300 ft.';
   if (S.phase === 'air') {
     const [ns] = nearestSite();
-    if (ns.kind === 'carrier') return `Carrier trap: ${S.gear ? '' : 'gear down (G), '}${S.hook ? '' : 'hook down (H), '}fly the ball and catch a wire.`;
+    if (ns.kind === 'carrier') return `Carrier trap: ${S.gear ? '' : 'gear down (G), '}${S.flapSel === 2 ? '' : 'flaps FULL (V), '}${S.hook ? '' : 'hook down (H), '}fly the ball and catch a wire.`;
     return S.gear ? 'Line up with any runway, or the carrier, and land.' : 'Pick a runway or the carrier, lower the gear with G, and land.';
   }
   if (S.phase === 'rollout') {
@@ -604,6 +664,7 @@ function drawMap() {
     st.rws.forEach(r => line([[r.x, -r.len / 2], [r.x, r.len / 2]], st, '#f3efe6', Math.max(5, r.w * s), null));
   }
   if (S.onGround && S.route) line(S.route, S.routeSite, '#3cff7a', 3, [6, 5]);
+  if (S.plan && S.plan.active < S.plan.wps.length) line([[S.x, S.z], ...S.plan.wps.slice(S.plan.active).map(w => [w.x, w.z])], null, '#ff5ad2', 2.5, null);
   mctx.restore();
   const [ns] = nearestSite();
   const rc = toMap(ns.x, ns.z), dd = Math.hypot(rc[0] - c, rc[1] - c);
@@ -644,6 +705,8 @@ function updateHUD() {
   cls('gearTxt', 'on', S.gearPos > 0.03);
   txt('hookTxt', S.hookPos > 0.9 ? 'Hook down' : S.hookPos < 0.1 ? 'Hook up' : 'Hook moving');
   cls('hookTxt', 'on', S.hookPos > 0.1);
+  txt('flapTxt', `Flaps ${FLAP_NAMES[S.flapSel]}`);
+  cls('flapTxt', 'on', S.flapSel > 0);
   txt('gAoa', `${S.gload.toFixed(1)} G · AoA ${Math.round(S.alpha / D2R)}°`);
   cls('gAoa', 'hot', S.gload > 7.5 || S.alpha > ALPHA_STALL * 0.9);
   txt('bank', `Bank ${Math.round(Math.abs(S.roll) / D2R)}° ${Math.abs(S.roll) < 0.02 ? '' : S.roll > 0 ? 'R' : 'L'}`);
@@ -655,7 +718,7 @@ function updateHUD() {
   if (running && S.phase === 'air') {
     const terr = terrainHeight(S.x + -Math.sin(S.yaw) * S.speed * 6, S.z + -Math.cos(S.yaw) * S.speed * 6);
     const [ns, nd] = nearestSite();
-    if (S.alpha > ALPHA_STALL * 0.92 || S.speed < 42) [w, hudWarn] = ['Stall. Push the nose down (↑) and add throttle.', 'STALL'];
+    if (S.alpha > ALPHA_STALL * 0.92 || S.speed < 42 - S.tef * 0.1) [w, hudWarn] = ['Stall. Push the nose down (↑) and add throttle.', 'STALL'];
     else if (terr > S.surf.h + 25 && S.alt < terr + 60) [w, hudWarn] = ['Terrain ahead. Pull up.', 'PULL UP'];
     else if (agl < 200 && Math.abs(S.roll) > 100 * D2R) [w, hudWarn] = ['Inverted and low. Roll upright.', 'ROLL'];
     else if (S.gload > 8.5) [w, hudWarn] = ['Over-G. Ease off the stick.', 'OVER-G'];
@@ -664,6 +727,7 @@ function updateHUD() {
     else if (agl < 60 && S.vs < -7) [w, hudWarn] = ['Sinking fast. Pull up.', 'SINK RATE'];
     else if (agl < 40 && Math.abs(S.roll) > 20 * D2R) [w, hudWarn] = ['Level the wings.', 'WINGS'];
     else if (Math.hypot(S.x, S.z - 2500) > WORLD_LIMIT) w = 'Too far out. Turn back toward the airfields.';
+    else if (S.flapSched) [w, hudWarn] = ['Flaps blown back to AUTO above 250 kt. Set AUTO with V, or slow down.', 'FLAP SCHED'];
   } else if (running && S.onGround && S.surf.type !== 'runway' && S.surf.type !== 'deck' && S.speed > 16) w = 'Taxi slower, under 30 kt.';
   else if (running && S.phase === 'rollout' && S.surf.type === 'deck' && !S.trap) [w, hudWarn] = ['Bolter. Full power, go around.', 'BOLTER'];
   if (!w && S.noticeT > 0) w = S.notice;
@@ -719,7 +783,8 @@ function updateChase(dt) {
 
 /* ---------- mouse camera: drag to look around, wheel to zoom, double-click to lock behind the jet ---------- */
 const CHASE_DIST = 22;
-const look3 = { free: false, yaw: 0, pitch: 0.2, dist: CHASE_DIST, headYaw: 0, headPitch: 0, drag: null };
+const PIT_FOV = 60;
+const look3 = { free: false, yaw: 0, pitch: 0.2, dist: CHASE_DIST, headYaw: 0, headPitch: 0, drag: null, pitFov: PIT_FOV };
 const gl = $('gl');
 const flying = () => !menuOpen() && !cardOpen();
 gl.addEventListener('pointerdown', e => {
@@ -753,14 +818,35 @@ const endDrag = e => { if (look3.drag) { look3.drag = null; gl.classList.remove(
 gl.addEventListener('pointerup', endDrag);
 gl.addEventListener('pointercancel', endDrag);
 gl.addEventListener('wheel', e => {
-  if (!flying() || camMode !== 0) return;
+  if (!flying()) return;
   e.preventDefault();
-  look3.dist = clamp(look3.dist * Math.exp(e.deltaY * 0.0012), 8, 250);
+  if (camMode === 0) look3.dist = clamp(look3.dist * Math.exp(e.deltaY * 0.0012), 8, 250);
+  else look3.pitFov = clamp(look3.pitFov * Math.exp(e.deltaY * 0.0008), 30, 85);   // cockpit: zoom in on the panel or out for the view
 }, { passive: false });
 gl.addEventListener('dblclick', () => {
   if (!flying()) return;
-  look3.free = false; look3.dist = CHASE_DIST;
+  look3.free = false; look3.dist = CHASE_DIST; look3.pitFov = PIT_FOV;
 });
+/* ---------- the pilot's head: turns on the neck, leans to look behind, sags under G, shakes in buffet ---------- */
+const NECK = new THREE.Vector3(0, -0.1, 0.09);                     // neck pivot, relative to the eye
+const head = { eye: new THREE.Vector3(), g: 0, shake: new THREE.Vector3() };
+function headPose(dt) {
+  const yaw = look3.headYaw, pitch = look3.headPitch;
+  // eye = neck + the neck-to-eye offset turned with the head
+  head.eye.copy(NECK).negate().applyQuaternion(headQ).add(NECK).add(EYE);
+  head.eye.x -= Math.sin(yaw) * 0.09 * Math.min(1, Math.abs(yaw) / 1.2);                 // lean toward the side you look to
+  head.eye.z -= Math.max(0, -pitch) * 0.08; head.eye.y -= Math.max(0, -pitch) * 0.03;  // lean forward to look down
+  const live = running && S.phase !== 'crashed';
+  const gTarget = live && !S.onGround ? clamp((S.gload - 1) * 0.011, -0.03, 0.07) : 0;
+  head.g += (gTarget - head.g) * Math.min(1, dt * 4);
+  head.eye.y -= head.g;
+  // buffet near the stall, and the runway rumbling through the wheels
+  const buffet = live ? (!S.onGround ? clamp((S.alpha / ALPHA_STALL - 0.8) * 5, 0, 1) * 0.006 : clamp(S.speed / 70, 0, 1) * 0.0018) : 0;
+  const t = clock * 31;
+  head.shake.set(Math.sin(t * 1.3) + Math.sin(t * 2.9), Math.sin(t * 1.7 + 1) + Math.sin(t * 3.7), 0).multiplyScalar(buffet);
+  head.eye.add(head.shake);
+  head.eye.y = Math.min(head.eye.y, 1.13);                          // the canopy is right above you
+}
 let last = performance.now(), orbit = 0.6, clock = 0;
 function frame(now) {
   const raw = (now - last) / 1000, dt = clamp(raw, 0, 0.05); last = now; clock += dt;   // the first rAF timestamp can predate `last`
@@ -769,7 +855,7 @@ function frame(now) {
 
   plane.position.set(S.x, S.alt + GEAR, S.z);
   plane.quaternion.copy(S.q);
-  jet.update(dt, { throttle: S.throttle, elev: clamp(S.elev, -1, 1), ail: clamp(S.ail, -1, 1), rud: clamp(S.rud, -1, 1), gearPos: S.gearPos, hookPos: S.hookPos, live: live() && running });
+  jet.update(dt, { throttle: S.throttle, elev: clamp(S.elev, -1, 1), ail: clamp(S.ail, -1, 1), rud: clamp(S.rud, -1, 1), gearPos: S.gearPos, hookPos: S.hookPos, flap: S.tef, live: live() && running });
 
   updateChase(dt);
   let fov = 60;
@@ -808,34 +894,49 @@ function frame(now) {
     camera.up.copy(camUp);
     camera.lookAt(look);
   } else {
-    // cockpit: drag to turn your head, double-click to look ahead again
+    // cockpit: drag to turn your head, double-click to look ahead again, wheel to zoom
     if (!look3.free) { look3.headYaw *= Math.exp(-dt * 6); look3.headPitch *= Math.exp(-dt * 6); }
-    tmp.set(0, 1.06, -4.05).applyQuaternion(plane.quaternion).add(plane.position);
-    camera.position.copy(tmp);
     headQ.setFromEuler(headE.set(look3.headPitch, look3.headYaw, 0, 'YXZ'));
+    headPose(dt);
+    camera.position.copy(head.eye).applyQuaternion(plane.quaternion).add(plane.position);
     camera.quaternion.copy(plane.quaternion).multiply(headQ);
-    fov = 60;
+    fov = look3.pitFov;
   }
   camOff.copy(camera.position).sub(plane.position);
   // Near plane as far out as the view allows: depth precision scales with it, and a close near plane makes
   // paint, taxiways and the coastline flicker against what's under them at a distance.
   const camAgl = camera.position.y - Math.max(WATER_Y, terrainHeight(camera.position.x, camera.position.z));
-  const near = camMode === 1 && !menuOpen() ? 0.3 : clamp(Math.min(camAgl * 0.25, look3.dist * 0.3), 1, 6);
+  const near = camMode === 1 && !(menuOpen() && !resumable) ? 0.5 : clamp(Math.min(camAgl * 0.25, look3.dist * 0.3), 1, 6);
   let proj = Math.abs(camera.near - near) > 0.05;
   if (proj) camera.near = near;
   if (Math.abs(camera.fov - fov) > 0.01) { camera.fov += (fov - camera.fov) * Math.min(1, dt * 3); proj = true; }
   if (proj) camera.updateProjectionMatrix();
 
-  const cockpit = camMode === 1 && !menuOpen() && !cardOpen() && running;
-  if (cockpit !== document.body.classList.contains('cockpit')) document.body.classList.toggle('cockpit', cockpit);
-  if (cockpit && live()) hud.draw(camera, S, { agl: S.alt - (S.surf ? S.surf.h : 0), mode: hudMode(), target: navTarget(), warn: hudWarn, brake: k('Space') && S.onGround });
-  else hud.clear();
+  const inPit = camMode === 1 && !(menuOpen() && !resumable);       // the camera is in the seat
+  jet.pilot.visible = jet.canopy.visible = !inPit;
+  const nav = inPit ? navTarget() : null, brake = k('Space') && S.onGround;
+  if (inPit) cockpit.update(dt, { S, position: plane.position, warn: hudWarn, brake, map: mapCv, target: nav.label });
+  const cockpitHud = inPit && !menuOpen() && !cardOpen() && running;
+  if (cockpitHud !== document.body.classList.contains('cockpit')) document.body.classList.toggle('cockpit', cockpitHud);
+  if (cockpitHud && live()) {
+    const combiner = cockpit.combCorners.map(v => v.clone().applyMatrix4(cockpit.root.matrixWorld));
+    hud.draw(camera, S, { agl: S.alt - (S.surf ? S.surf.h : 0), mode: hudMode(), target: nav, warn: hudWarn, brake, combiner });
+  } else hud.clear();
 
   target.set(S.x, S.alt, S.z);
   env.update(camera, target, dt);
   updateWorld(dt, clock, S.x, S.z);
   updateLandingAids(S.x, S.z, S.alt); updateHUD(); updateAudio();
+  if (efb.open) efb.update(dt, { S, plan: S.plan, near: nearestSite()[0], fuel: S.fuel, time: S.time, depName: S.dep ? S.dep.end.name : '',
+    taxi: S.route && S.routeSite ? S.route.map(p => toWorld(S.routeSite, p[0], p[1])) : null });
+  renderer.clear();
   renderer.render(scene, camera);
+  if (inPit) {
+    pitCam.position.copy(camera.position); pitCam.quaternion.copy(camera.quaternion);
+    if (pitCam.fov !== camera.fov || pitCam.aspect !== camera.aspect) { pitCam.fov = camera.fov; pitCam.aspect = camera.aspect; pitCam.updateProjectionMatrix(); }
+    renderer.clearDepth();
+    renderer.render(pitScene, pitCam);
+  }
   requestAnimationFrame(frame);
 }
 

@@ -7,7 +7,7 @@ export const VR = 57;                         // rotation speed on the runway
 export const ALPHA_STALL = 15 * Math.PI / 180;
 const ALPHA_MAX = 24 * Math.PI / 180;         // fly-by-wire angle-of-attack limit
 const CL_SLOPE = 5.0, K_LIFT = 0.004;         // lift accel = K_LIFT * V² * CL
-const CD0 = 0.00045, CD_GEAR = 0.00016, CD_HOOK = 0.00001, K_IND = 0.00055, K_SIDE = 0.0012;
+const CD0 = 0.00045, CD_GEAR = 0.00016, CD_HOOK = 0.00001, CD_FLAP = 0.00014, K_IND = 0.00055, K_SIDE = 0.0012;
 const G_MAX = 9, G_MIN = -3;
 const N_TURN_MAX = 2.5;                       // most g the fly-by-wire adds on its own to hold a banked turn
 
@@ -15,11 +15,24 @@ const _f = new THREE.Vector3(), _u = new THREE.Vector3(), _r = new THREE.Vector3
 const _acc = new THREE.Vector3(), _ld = new THREE.Vector3(), _w = new THREE.Vector3();
 const _dq = new THREE.Quaternion(), _e = new THREE.Euler();
 
-export function liftCoeff(a) {
-  const s = Math.sign(a), m = Math.abs(a);
-  if (m <= ALPHA_STALL) return CL_SLOPE * a;
-  return s * Math.max(0.6, CL_SLOPE * ALPHA_STALL - (m - ALPHA_STALL) * 3.2);   // post-stall lift loss
+/**
+ * Lift coefficient at angle of attack `a`. Trailing-edge flaps add lift at every angle (`dCL`); leading-edge
+ * flaps delay the stall (`dStall`, radians).
+ */
+export function liftCoeff(a, dCL = 0, dStall = 0) {
+  const s = Math.sign(a), m = Math.abs(a), stall = ALPHA_STALL + dStall;
+  if (m <= stall) return CL_SLOPE * a + dCL;
+  return s * Math.max(0.6, CL_SLOPE * stall - (m - stall) * 3.2) + dCL;   // post-stall lift loss
 }
+
+/* ---------- flaps, F/A-18 style: a three-position switch, AUTO / HALF / FULL ---------- */
+export const FLAP_NAMES = ['AUTO', 'HALF', 'FULL'];
+const TEF_SET = [0, 30, 45];                       // trailing-edge flap, degrees, for HALF and FULL
+const FLAP_BLOWBACK = 250 / 1.944;                 // above 250 kt, HALF and FULL fall back to the AUTO schedule
+const flapLift = S => S.tef * 0.0075;              // FULL adds ~0.34 to CL
+const flapStall = S => S.lef / 25 * 3 * Math.PI / 180;   // fully drooped leading edge buys ~3° of stall margin
+/** Rotation speed on the runway: flaps let the jet fly sooner. */
+export const rotateSpeed = S => VR - S.tef * 0.22;
 const density = alt => Math.exp(-Math.max(0, alt) / 9500);
 
 /** Engine thrust as acceleration; the last 10% of throttle is afterburner. */
@@ -36,6 +49,14 @@ export function stepSystems(S, input, dt) {
   S.throttle = Math.max(0, Math.min(1, S.throttle + input.throttle * 0.6 * dt));
   S.gearPos = ease(S.gearPos, S.gear ? 1 : 0, 1 / 2.2);         // ~2 s transit
   S.hookPos = ease(S.hookPos, S.hook ? 1 : 0, 1 / 0.8);
+  // AUTO schedules both flaps with angle of attack at low speed; HALF / FULL set the trailing edge, unless
+  // we're too fast, when they blow back to the AUTO schedule (the FLAP SCHED caution)
+  const aDeg = Math.max(0, (S.onGround ? 0 : S.alpha) * 180 / Math.PI), slow = S.speed < FLAP_BLOWBACK;
+  S.flapSched = S.flapSel > 0 && !slow;
+  const tefAuto = slow ? Math.min(8, Math.max(0, (aDeg - 2) * 1.2)) : 0;
+  const tef = S.flapSel > 0 && slow ? TEF_SET[S.flapSel] : tefAuto;
+  const lef = Math.min(25, Math.max(S.flapSel > 0 && slow ? 12 : 0, (aDeg - 3) * 1.5));
+  S.tef = ease(S.tef, tef, 15); S.lef = ease(S.lef, lef, 20);
 }
 
 /** Derive yaw / pitch / roll (for HUD, guidance and camera) from the attitude quaternion. */
@@ -57,14 +78,14 @@ export function stepAir(S, dt) {
   const V = Math.max(0.5, S.v.length()), rho = density(S.alt), qd = V * V * rho;
   const vf = S.v.dot(_f), vu = S.v.dot(_u), vr = S.v.dot(_r);
   const alpha = Math.atan2(-vu, vf), beta = Math.atan2(vr, Math.max(1, vf));
-  const CL = liftCoeff(alpha);
+  const CL = liftCoeff(alpha, flapLift(S), flapStall(S));
   let lift = K_LIFT * qd * CL;
   lift = Math.max(G_MIN * G, Math.min(G_MAX * G, lift));
   const CLe = lift / (K_LIFT * qd);                    // lift actually produced, for induced drag
   _vh.copy(S.v).divideScalar(V);
   _ld.copy(_u).addScaledVector(_vh, -_u.dot(_vh));
   if (_ld.lengthSq() < 1e-6) _ld.copy(_u); else _ld.normalize();
-  const drag = qd * (CD0 + CD_GEAR * S.gearPos + CD_HOOK * S.hookPos + K_IND * CLe * CLe);
+  const drag = qd * (CD0 + CD_GEAR * S.gearPos + CD_HOOK * S.hookPos + CD_FLAP * S.tef / 45 + K_IND * CLe * CLe);
   const thrust = thrustAcc(S.throttle, S.alt);
   _acc.set(0, -G, 0)
     .addScaledVector(_f, thrust)
@@ -143,18 +164,18 @@ export function toGround(S) {
 export function stepGround(S, dt, { paved, brake, extra = 0, lockSteer = false, holdPitch = null }) {
   const V = S.speed, thrust = thrustAcc(S.throttle, S.alt);
   const rolling = paved ? 0.25 + 0.04 * V : 2.5 + 0.1 * V;
-  const drag = V * V * (CD0 + CD_GEAR * S.gearPos);
+  const drag = V * V * (CD0 + CD_GEAR * S.gearPos + CD_FLAP * S.tef / 45);
   S.speed = Math.max(0, V + (thrust - drag - rolling - (brake ? 6 : 0) + extra) * dt);
   if (!lockSteer) {
     const steer = Math.max(-1, Math.min(1, S.rud + S.ail * 0.5));
     S.yaw -= steer * 0.65 * Math.min(1, V / 4) / (1 + V / 22) * dt;
   }
   if (holdPitch !== null) S.pitch += (holdPitch - S.pitch) * Math.min(1, dt * 3);
-  else if (V > VR * 0.85 && S.elev > 0) S.pitch = Math.min(S.pitch + 0.32 * S.elev * dt, 13 * Math.PI / 180);
+  else if (V > rotateSpeed(S) * 0.85 && S.elev > 0) S.pitch = Math.min(S.pitch + 0.32 * S.elev * dt, 13 * Math.PI / 180);
   else S.pitch = Math.max(0, S.pitch - 0.25 * dt);
   S.roll = 0; S.vs = 0; S.alpha = S.pitch; S.gload = 1;
   setAttitude(S, S.yaw, S.pitch, 0);
   const h = S.speed * Math.cos(S.pitch);
   S.x += -Math.sin(S.yaw) * h * dt; S.z += -Math.cos(S.yaw) * h * dt;
-  return K_LIFT * S.speed * S.speed * density(S.alt) * liftCoeff(S.pitch);
+  return K_LIFT * S.speed * S.speed * density(S.alt) * liftCoeff(S.pitch, flapLift(S), flapStall(S));
 }
