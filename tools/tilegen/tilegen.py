@@ -291,7 +291,7 @@ def _naip_init(items, fill):
         GDAL_HTTP_MAX_RETRY="4",
         GDAL_HTTP_RETRY_DELAY="2",
         VSI_CACHE="TRUE",
-        GDAL_CACHEMAX="256",
+        GDAL_CACHEMAX=256,  # rasterio passes this to GDALSetCacheMax64, which needs an int
     )
     _W["env"].__enter__()
 
