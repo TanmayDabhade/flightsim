@@ -380,13 +380,13 @@ fn animate(
             Part::Strobe => *vis = if strobe { Visibility::Inherited } else { Visibility::Hidden },
         }
     }
-    if let Some(m) = mats.get_mut(&jm.burner) {
+    if let Some(mut m) = mats.get_mut(&jm.burner) {
         m.emissive = LinearRgba::new(1.0, 0.35, 0.1, 1.0) * (th * 1.5 + ab * 2.0) * 4.0;
     }
-    if let Some(m) = mats.get_mut(&jm.flame_outer) {
+    if let Some(mut m) = mats.get_mut(&jm.flame_outer) {
         m.base_color = LinearRgba::new(4.0, if ab > 0.0 { 1.5 } else { 1.1 }, 0.3, 0.18 + th * 0.35 + ab * 0.3).into();
     }
-    if let Some(m) = mats.get_mut(&jm.flame_core) {
+    if let Some(mut m) = mats.get_mut(&jm.flame_core) {
         m.base_color = LinearRgba::new(1.6, 2.4, 4.0, 0.35 + th * 0.4).into();
     }
 }
