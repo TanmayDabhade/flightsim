@@ -37,10 +37,10 @@ fn spawn(mut commands: Commands, mut media: ResMut<Assets<ScatteringMedium>>) {
     commands.spawn((
         DirectionalLight { illuminance: lux::RAW_SUNLIGHT, shadow_maps_enabled: true, ..default() },
         CascadeShadowConfigBuilder {
-            num_cascades: 4,
+            num_cascades: 2,
             minimum_distance: 0.3,
             first_cascade_far_bound: 60.0,
-            maximum_distance: 3_000.0, // only the jet casts shadows; terrain is lit by its normals
+            maximum_distance: 800.0, // only the jet casts shadows; terrain is lit by its normals
             overlap_proportion: 0.2,
         }
         .build(),

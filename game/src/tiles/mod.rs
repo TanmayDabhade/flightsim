@@ -28,7 +28,7 @@ use key::TileKey;
 const SPLIT_PX: f64 = 1.5;
 const IMG_SIZE: f64 = 512.0;
 const MAX_IN_FLIGHT: usize = 16;
-const MAX_SPAWNS_PER_FRAME: usize = 8;
+const MAX_SPAWNS_PER_FRAME: usize = 3;
 const MAX_TILES: usize = 700;
 
 #[derive(Resource)]

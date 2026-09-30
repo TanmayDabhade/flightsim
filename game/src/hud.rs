@@ -1,8 +1,10 @@
 //! Minimal flight data overlay until the real HUD (piece 3) lands.
 
+use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
 use bevy::text::FontSize;
 
+use crate::camera::RenderScale;
 use crate::geo;
 use crate::origin::Frame;
 use crate::sim::Sim;
@@ -14,7 +16,9 @@ pub struct HudPlugin;
 
 impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, spawn).add_systems(Update, update.in_set(Frame::Place));
+        app.add_plugins(FrameTimeDiagnosticsPlugin::default())
+            .add_systems(Startup, spawn)
+            .add_systems(Update, update.in_set(Frame::Place));
     }
 }
 
@@ -35,7 +39,7 @@ fn spawn(mut commands: Commands) {
     ));
 }
 
-fn update(sim: Res<Sim>, mut q: Query<&mut Text, With<Readout>>) {
+fn update(sim: Res<Sim>, diag: Res<DiagnosticsStore>, rs: Option<Res<RenderScale>>, mut q: Query<&mut Text, With<Readout>>) {
     let g = geo::from_ecef(sim.pos);
     let s = &sim.fs;
     let mut text = format!(
@@ -53,6 +57,10 @@ fn update(sim: Res<Sim>, mut q: Query<&mut Text, With<Readout>>) {
         g.lat,
         g.lon,
     );
+    let fps = diag.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
+    if let Some(rs) = rs {
+        text.push_str(&format!("\n{fps:.0} fps   render {}x{} ({:.0}%)", rs.size.x, rs.size.y, rs.scale * 100.0));
+    }
     if sim.crashed {
         text.push_str("\n\nCRASHED — press R to restart");
     }
