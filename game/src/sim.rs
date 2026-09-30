@@ -38,7 +38,10 @@ impl Sim {
     pub fn spawn() -> Self {
         let pos = geo::to_ecef(SPAWN_LAT, SPAWN_LON, SPAWN_ALT);
         let r = DQuat::from_mat3(&geo::ecef_to_local(SPAWN_LAT, SPAWN_LON));
-        let mut fs = State { alt: SPAWN_ALT, throttle: 0.62, speed: SPAWN_SPEED, ..default() };
+        let mut fs = State::default();
+        fs.alt = SPAWN_ALT;
+        fs.throttle = 0.62;
+        fs.speed = SPAWN_SPEED;
         flight::set_attitude(&mut fs, -SPAWN_HDG.to_radians(), 0.03, 0.0);
         fs.v = fs.q * DVec3::NEG_Z * SPAWN_SPEED;
         let q = r.inverse() * fs.q;

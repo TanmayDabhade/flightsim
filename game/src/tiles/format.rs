@@ -100,10 +100,6 @@ impl Dem {
         let bot = h(x0, y0 + 1) + (h(x0 + 1, y0 + 1) - h(x0, y0 + 1)) * fx;
         top + (bot - top) * fy
     }
-
-    pub fn range(&self) -> (f32, f32) {
-        self.heights.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &h| (lo.min(h), hi.max(h)))
-    }
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 use bevy::math::{DQuat, DVec3, EulerRot};
 
 pub const G: f64 = 9.81;
+#[allow(dead_code)] // runway rotation: piece 2
 pub const VR: f64 = 57.0;
 pub const ALPHA_STALL: f64 = 15.0 * std::f64::consts::PI / 180.0;
 const ALPHA_MAX: f64 = 24.0 * std::f64::consts::PI / 180.0;
@@ -21,6 +22,7 @@ const G_MAX: f64 = 9.0;
 const G_MIN: f64 = -3.0;
 const N_TURN_MAX: f64 = 2.5;
 
+#[allow(dead_code)] // flap switch UI: piece 4
 pub const FLAP_NAMES: [&str; 3] = ["AUTO", "HALF", "FULL"];
 const TEF_SET: [f64; 3] = [0.0, 30.0, 45.0];
 const FLAP_BLOWBACK: f64 = 250.0 / 1.944;
@@ -115,6 +117,7 @@ fn flap_lift(s: &State) -> f64 {
 fn flap_stall(s: &State) -> f64 {
     s.lef / 25.0 * 3.0 * std::f64::consts::PI / 180.0
 }
+#[allow(dead_code)] // runway rotation: piece 2
 pub fn rotate_speed(s: &State) -> f64 {
     VR - s.tef * 0.22
 }

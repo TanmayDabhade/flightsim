@@ -1,7 +1,7 @@
 //! WGS84 ellipsoid maths. The ellipsoid surface is treated as mean sea level.
 //! Angles in degrees, lengths in metres, ECEF = Earth-centred, Earth-fixed.
 
-use bevy::math::{DMat3, DQuat, DVec3};
+use bevy::math::{DMat3, DVec3};
 
 pub const A: f64 = 6_378_137.0;
 pub const F: f64 = 1.0 / 298.257_223_563;
@@ -12,15 +12,6 @@ pub struct Geo {
     pub lat: f64,
     pub lon: f64,
     pub h: f64,
-}
-
-impl Geo {
-    pub const fn new(lat: f64, lon: f64, h: f64) -> Self {
-        Self { lat, lon, h }
-    }
-    pub fn ecef(self) -> DVec3 {
-        to_ecef(self.lat, self.lon, self.h)
-    }
 }
 
 pub fn to_ecef(lat: f64, lon: f64, h: f64) -> DVec3 {
@@ -60,10 +51,6 @@ pub fn enu(lat: f64, lon: f64) -> (DVec3, DVec3, DVec3) {
 pub fn ecef_to_local(lat: f64, lon: f64) -> DMat3 {
     let (e, n, u) = enu(lat, lon);
     DMat3::from_cols(e, u, -n).transpose()
-}
-
-pub fn ecef_to_local_quat(lat: f64, lon: f64) -> DQuat {
-    DQuat::from_mat3(&ecef_to_local(lat, lon))
 }
 
 /// Great-circle-ish metres per degree at a latitude (for detail-texture coordinates and sizes).

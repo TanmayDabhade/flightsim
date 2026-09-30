@@ -45,6 +45,10 @@ impl TileSource {
         match std::fs::read(root.join("manifest.json")).map_err(|e| e.to_string()).and_then(|b| {
             serde_json::from_slice::<Manifest>(&b).map_err(|e| e.to_string())
         }) {
+            Ok(manifest) if manifest.format != 1 => {
+                warn!("terrain tiles at {} are format {}, expected 1; regenerate them. Using the placeholder globe.", root.display(), manifest.format);
+                Self { root: None, manifest: Manifest::synthetic() }
+            }
             Ok(manifest) => {
                 info!("terrain tiles: {} (areas: {})", root.display(), manifest.areas.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "));
                 Self { root: Some(root), manifest }

@@ -55,6 +55,7 @@ impl TileKey {
     pub fn parent(self) -> Option<TileKey> {
         (self.z > 0).then(|| TileKey::new(self.z - 1, self.x / 2, self.y / 2))
     }
+    #[cfg(test)]
     pub fn ancestor_at(self, z: u8) -> TileKey {
         let d = self.z - z;
         TileKey::new(z, self.x >> d, self.y >> d)

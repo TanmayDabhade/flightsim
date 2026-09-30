@@ -23,13 +23,6 @@ impl MeshBuf {
         self
     }
 
-    pub fn map(mut self, f: impl Fn(Vec3) -> Vec3) -> Self {
-        for p in &mut self.pos {
-            *p = f(*p);
-        }
-        self
-    }
-
     /// Area-weighted vertex normals (like three's computeVertexNormals).
     pub fn normals(&self) -> Vec<Vec3> {
         let mut n = vec![Vec3::ZERO; self.pos.len()];
