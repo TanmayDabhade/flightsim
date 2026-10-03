@@ -25,23 +25,23 @@ struct TerrainParams {
 @group(#{MATERIAL_BIND_GROUP}) @binding(108) var rock_smp: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(109) var rock_n_tex: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(110) var rock_n_smp: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(111) var water_n_tex: texture_2d<f32>;
 
 fn lum(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-// Slope (d/deast, d/dsouth) of a few travelling swells, in metres.
-fn waves(p: vec2<f32>, t: f32) -> vec2<f32> {
-    var s = vec2<f32>(0.0);
-    var dirs = array<vec2<f32>, 4>(vec2(0.8, 0.6), vec2(-0.3, 0.95), vec2(0.97, -0.24), vec2(-0.7, -0.7));
-    var lens = array<f32, 4>(23.0, 11.0, 5.3, 2.1);
-    for (var i = 0; i < 4; i++) {
-        let k = 6.2831853 / lens[i];
-        let amp = lens[i] * 0.012;
-        let ph = k * dot(dirs[i], p) + t * sqrt(9.81 * k);
-        s += dirs[i] * (amp * k * cos(ph));
-    }
-    return s;
+// One layer of ripples: the generated normal map, repeating every `period` metres (a power of two, so it lines
+// up across tiles) and drifting with `drift` (tile lengths per second). Returns the slope (d/deast, d/dsouth)
+// scaled by `k` in xy, and in z the slope variance the mip chain averaged away (a shortened normal), which
+// becomes roughness instead of disappearing.
+fn ripples(uvm: vec2<f32>, period: f32, drift: vec2<f32>, t: f32, k: f32) -> vec3<f32> {
+    let uv = uvm / period + fract(drift * t);
+    let n = textureSample(water_n_tex, ground_n_smp, uv).xyz * 2.0 - 1.0;
+    let len = max(length(n), 0.05);
+    let slope = n.xy / max(n.z, 0.2);
+    let lost = max(1.0 - len - 0.008, 0.0) / len; // 0.008: 8-bit quantisation, not real averaging
+    return vec3<f32>(slope * k, lost * k * k);
 }
 
 @fragment
@@ -75,14 +75,22 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // water
     let wuv = in.uv * params.water_rect.zw + params.water_rect.xy;
     let w = smoothstep(0.35, 0.65, textureSample(water_tex, water_smp, wuv).r);
-    let s = waves(uvm, globals.time) * (1.0 - smoothstep(1500.0, 15000.0, dist));
+    let tm = globals.time;
+    let r1 = ripples(uvm, 512.0, vec2<f32>(0.0049, 0.0018), tm, 0.55);
+    let r2 = ripples(uvm, 128.0, vec2<f32>(-0.0041, 0.0093), tm, 0.8);
+    let r3 = ripples(uvm, 32.0, vec2<f32>(0.0215, -0.0068), tm, 0.6);
+    let s = r1.xy + r2.xy + r3.xy;
     let nw = normalize(n0 - t * s.x + b * s.y);
     n = normalize(mix(n, nw, w));
-    color = mix(color, mix(base, vec3<f32>(0.015, 0.04, 0.05), 0.55), w);
+    // turbid bay water: mostly a deep blue-green, keeping a little of the photo's tone so channels still read
+    color = mix(color, mix(vec3<f32>(0.012, 0.032, 0.04), base * 0.5, 0.3), w);
+    // roughness: glassy up close; far away the ripples the mips averaged out widen the sun's glint instead
+    let a0 = 0.05 * 0.05;
+    let wr = sqrt(sqrt(a0 * a0 + 2.0 * (r1.z + r2.z + r3.z)));
 
     pbr_input.N = n;
     pbr_input.material.base_color = vec4<f32>(color, 1.0);
-    pbr_input.material.perceptual_roughness = mix(pbr_input.material.perceptual_roughness, 0.07, w);
+    pbr_input.material.perceptual_roughness = mix(pbr_input.material.perceptual_roughness, clamp(wr, 0.05, 0.6), w);
 
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr_input);

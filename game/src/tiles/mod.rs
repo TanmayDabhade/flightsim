@@ -221,6 +221,7 @@ fn finish_loads(
                 ground_normal: detail.ground_normal.clone(),
                 rock: detail.rock.clone(),
                 rock_normal: detail.rock_normal.clone(),
+                water_normal: detail.water_normal.clone(),
             },
         });
         let entity = commands

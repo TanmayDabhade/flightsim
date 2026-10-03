@@ -1,5 +1,7 @@
 //! Terrain material: the tile's aerial image as base colour, CC0 detail textures blended in near the camera
 //! (ground on gentle slopes, rock on steep ones), and a water surface wherever the tile's water mask says so.
+//! Water ripples come from a generated, mipmapped normal map sampled at three scales, so they filter cleanly
+//! with distance instead of aliasing into moiré the way analytic waves do.
 
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
@@ -43,6 +45,9 @@ pub struct TerrainExt {
     #[texture(109)]
     #[sampler(110)]
     pub rock_normal: Handle<Image>,
+    /// Sampled with the ground normal sampler (repeat, trilinear, anisotropic) to stay under Metal's limit.
+    #[texture(111)]
+    pub water_normal: Handle<Image>,
 }
 
 impl MaterialExtension for TerrainExt {
@@ -57,6 +62,7 @@ pub struct DetailTextures {
     pub ground_normal: Handle<Image>,
     pub rock: Handle<Image>,
     pub rock_normal: Handle<Image>,
+    pub water_normal: Handle<Image>,
     pub params: TerrainParams,
 }
 
@@ -202,11 +208,13 @@ fn load_detail(images: &mut Assets<Image>) -> DetailTextures {
     };
     let ground_normal = normal("ground_normal.jpg");
     let rock_normal = normal("rock_normal.jpg");
+    let water_normal = images.add(water_normal_image(256));
     DetailTextures {
         ground,
         ground_normal,
         rock,
         rock_normal,
+        water_normal,
         params: TerrainParams {
             water_rect: Vec4::new(0.0, 0.0, 1.0, 1.0),
             detail: Vec4::new(0.85, 150.0, 2500.0, 0.0),
@@ -216,9 +224,84 @@ fn load_detail(images: &mut Assets<Image>) -> DetailTextures {
     }
 }
 
+/// Tileable `n` x `n` ripple normal map (tangent space, z up; x east, y south). It is a sum of travelling-wave
+/// components with whole-number wave vectors, so it repeats seamlessly; directions cluster around a westerly
+/// breeze, finer ripples are a little less steep, and the whole is scaled to an RMS slope of `WATER_RMS_SLOPE`.
+pub fn water_normal_image(n: usize) -> Image {
+    let slopes = water_slopes(n);
+    let mut rgba = Vec::with_capacity(n * n * 4);
+    for (sx, sy) in slopes {
+        let v = Vec3::new(-sx, -sy, 1.0).normalize();
+        rgba.extend_from_slice(&[enc(v.x), enc(v.y), enc(v.z), 255]);
+    }
+    linear_image(rgba, n as u32, n as u32, true)
+}
+
+const WATER_RMS_SLOPE: f32 = 0.12;
+
+fn enc(c: f32) -> u8 {
+    ((c * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Height-field slopes (d/dx east, d/dy south) per texel, in "tile = 1" units scaled to the target RMS.
+fn water_slopes(n: usize) -> Vec<(f32, f32)> {
+    let mut seed: u32 = 0x2545_F491;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as f32 / 16_777_216.0
+    };
+    let wind = 0.35f32; // radians from east
+    let mut waves: Vec<(f32, f32, f32, f32)> = vec![]; // kx, ky (cycles per tile), slope amplitude, phase
+    while waves.len() < 56 {
+        let k = 2.0 * 14f32.powf(rnd()); // 2..28 cycles per tile
+        let ang = wind + (rnd() - 0.5) * 2.6 + if rnd() < 0.2 { std::f32::consts::PI } else { 0.0 };
+        let (kx, ky) = ((k * ang.cos()).round(), (k * ang.sin()).round());
+        if kx == 0.0 && ky == 0.0 {
+            continue;
+        }
+        let kk = (kx * kx + ky * ky).sqrt();
+        waves.push((kx, ky, kk.powf(-0.3) * (0.6 + 0.8 * rnd()), rnd() * std::f32::consts::TAU));
+    }
+    let tau = std::f32::consts::TAU;
+    let mut out = Vec::with_capacity(n * n);
+    let mut sum2 = 0.0f64;
+    for j in 0..n {
+        let v = j as f32 / n as f32;
+        for i in 0..n {
+            let u = i as f32 / n as f32;
+            let (mut sx, mut sy) = (0.0f32, 0.0f32);
+            for &(kx, ky, a, ph) in &waves {
+                let c = (tau * (kx * u + ky * v) + ph).cos();
+                let kk = (kx * kx + ky * ky).sqrt();
+                sx += a * c * kx / kk;
+                sy += a * c * ky / kk;
+            }
+            sum2 += (sx * sx + sy * sy) as f64;
+            out.push((sx, sy));
+        }
+    }
+    let rms = (sum2 / (n * n) as f64).sqrt().max(1e-6) as f32;
+    let s = WATER_RMS_SLOPE / rms;
+    out.into_iter().map(|(x, y)| (x * s, y * s)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn water_normals_tile_and_have_the_target_slope() {
+        let n = 32;
+        let s = water_slopes(n);
+        let rms = (s.iter().map(|(x, y)| x * x + y * y).sum::<f32>() / s.len() as f32).sqrt();
+        assert!((rms - WATER_RMS_SLOPE).abs() < 1e-3, "{rms}");
+        // whole-number wave vectors: the row past the edge would equal row 0, so neighbours across the seam are
+        // as close as neighbours inside the tile
+        let d = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+        let seam = (0..n).map(|j| d(s[j * n + n - 1], s[j * n])).fold(0.0f32, f32::max);
+        let inner = (0..n).map(|j| d(s[j * n + 1], s[j * n])).fold(0.0f32, f32::max);
+        assert!(seam < inner * 2.5, "seam {seam} inner {inner}");
+    }
 
     #[test]
     fn mips_go_down_to_one_pixel() {
