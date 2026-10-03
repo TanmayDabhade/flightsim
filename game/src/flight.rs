@@ -1,12 +1,11 @@
 //! Flight model, ported from src/flight.js: full 3-D attitude with angle-of-attack lift, drag, sideslip and
-//! fly-by-wire style rate control. It works in a local flat frame (+Y up, -Z north, nose along body -Z);
+//! fly-by-wire style rate control, plus the JS ground-roll model. It works in a local flat frame (+Y up, -Z north, nose along body -Z);
 //! the simulation re-expresses the state in the frame under the jet before every step.
 //! Units: metres, seconds, radians.
 
 use bevy::math::{DQuat, DVec3, EulerRot};
 
 pub const G: f64 = 9.81;
-#[allow(dead_code)] // runway rotation: piece 2
 pub const VR: f64 = 57.0;
 pub const ALPHA_STALL: f64 = 15.0 * std::f64::consts::PI / 180.0;
 const ALPHA_MAX: f64 = 24.0 * std::f64::consts::PI / 180.0;
@@ -22,7 +21,6 @@ const G_MAX: f64 = 9.0;
 const G_MIN: f64 = -3.0;
 const N_TURN_MAX: f64 = 2.5;
 
-#[allow(dead_code)] // flap switch UI: piece 4
 pub const FLAP_NAMES: [&str; 3] = ["AUTO", "HALF", "FULL"];
 const TEF_SET: [f64; 3] = [0.0, 30.0, 45.0];
 const FLAP_BLOWBACK: f64 = 250.0 / 1.944;
@@ -117,7 +115,6 @@ fn flap_lift(s: &State) -> f64 {
 fn flap_stall(s: &State) -> f64 {
     s.lef / 25.0 * 3.0 * std::f64::consts::PI / 180.0
 }
-#[allow(dead_code)] // runway rotation: piece 2
 pub fn rotate_speed(s: &State) -> f64 {
     VR - s.tef * 0.22
 }
@@ -225,6 +222,53 @@ pub fn step_air(s: &mut State, dt: f64) {
     s.vs = s.v.y;
 }
 
+/// Leave the ground: carry the rolling speed and attitude into the 3-D state.
+pub fn to_air(s: &mut State) {
+    set_attitude(s, s.yaw, s.pitch, 0.0);
+    s.v = DVec3::new(-s.yaw.sin(), 0.0, -s.yaw.cos()) * s.speed;
+    s.v.y = s.v.y.max(s.vs);
+    s.w = DVec3::ZERO;
+    s.on_ground = false;
+}
+
+/// Settle onto the wheels: keep heading, drop roll, carry forward speed.
+pub fn to_ground(s: &mut State) {
+    sync_angles(s);
+    let (fx, fz) = (-s.yaw.sin(), -s.yaw.cos());
+    s.speed = (s.v.x * fx + s.v.z * fz).max(0.0);
+    s.pitch = s.pitch.max(0.0);
+    s.roll = 0.0;
+    s.v = DVec3::ZERO;
+    s.w = DVec3::ZERO;
+    set_attitude(s, s.yaw, s.pitch, 0.0);
+    s.on_ground = true;
+}
+
+/// One ground step: thrust against drag, rolling resistance and brakes; nosewheel steering from rudder (and
+/// half the roll input); rotation with back stick near rotate speed. Sets `v` to the rolling velocity and
+/// returns the lift acceleration, so the caller can decide on lift-off.
+pub fn step_ground(s: &mut State, dt: f64, paved: bool, brake: bool) -> f64 {
+    let v = s.speed;
+    let thrust = thrust_acc(s.throttle, s.alt);
+    let rolling = if paved { 0.25 + 0.04 * v } else { 2.5 + 0.1 * v };
+    let drag = v * v * (CD0 + CD_GEAR * s.gear_pos + CD_FLAP * s.tef / 45.0);
+    s.speed = (v + (thrust - drag - rolling - if brake { 6.0 } else { 0.0 }) * dt).max(0.0);
+    let steer = (s.rud + s.ail * 0.5).clamp(-1.0, 1.0);
+    s.yaw -= steer * 0.65 * (v / 4.0).min(1.0) / (1.0 + v / 22.0) * dt;
+    if v > rotate_speed(s) * 0.85 && s.elev > 0.0 {
+        s.pitch = (s.pitch + 0.32 * s.elev * dt).min(13f64.to_radians());
+    } else {
+        s.pitch = (s.pitch - 0.25 * dt).max(0.0);
+    }
+    s.roll = 0.0;
+    s.vs = 0.0;
+    s.alpha = s.pitch;
+    s.gload = 1.0;
+    set_attitude(s, s.yaw, s.pitch, 0.0);
+    s.v = DVec3::new(-s.yaw.sin(), 0.0, -s.yaw.cos()) * (s.speed * s.pitch.cos());
+    K_LIFT * s.speed * s.speed * density(s.alt) * lift_coeff(s.pitch, flap_lift(s), flap_stall(s))
+}
+
 /// Bank-coupled pitch: in a bank the jet pulls on its own for the load factor that holds the flight path,
 /// n = cos(climb) / cos(bank), capped at N_TURN_MAX; never past the stall, and it fades out while the stick
 /// is deflected.
@@ -309,6 +353,39 @@ mod tests {
         assert!((s.q * DVec3::NEG_Z - DVec3::NEG_Z).length() < 1e-12);
         set_attitude(&mut s, 0.5, 0.0, 0.0);
         assert!((s.q * DVec3::NEG_Z).x < 0.0);
+    }
+
+    #[test]
+    fn ground_roll_accelerates_rotates_and_lifts_off() {
+        let mut s = State { throttle: 1.0, gear: true, gear_pos: 1.0, ..default_state() };
+        set_attitude(&mut s, 0.4, 0.0, 0.0);
+        to_ground(&mut s);
+        let dt = 1.0 / 60.0;
+        let mut lifted = false;
+        for _ in 0..(40.0 / dt) as usize {
+            let lift = step_ground(&mut s, dt, true, false);
+            s.elev = if s.speed > rotate_speed(&s) { 1.0 } else { 0.0 };
+            if lift > G * 1.02 && s.elev > 0.0 {
+                lifted = true;
+                break;
+            }
+        }
+        assert!(lifted, "speed {} pitch {}", s.speed, s.pitch);
+        assert!((s.yaw - 0.4).abs() < 1e-9, "no steering input, so the heading holds");
+        to_air(&mut s);
+        assert!(!s.on_ground && s.v.length() > VR * 0.8);
+    }
+
+    #[test]
+    fn brakes_stop_the_roll() {
+        let mut s = State { speed: 70.0, gear: true, gear_pos: 1.0, ..default_state() };
+        to_ground(&mut s);
+        s.speed = 70.0;
+        let dt = 1.0 / 60.0;
+        for _ in 0..(30.0 / dt) as usize {
+            step_ground(&mut s, dt, true, true);
+        }
+        assert_eq!(s.speed, 0.0);
     }
 
     #[test]

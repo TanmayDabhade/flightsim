@@ -17,6 +17,7 @@ use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use bevy::tasks::{futures::check_ready, AsyncComputeTaskPool, Task};
 
+use crate::airports::{AirportSet, Airports};
 use crate::camera::CameraView;
 use crate::geo;
 use crate::origin::{EcefAnchor, Focus, Frame, RenderOrigin};
@@ -94,6 +95,7 @@ pub struct TileCache {
     entries: HashMap<TileKey, Entry>,
     drawn: HashSet<TileKey>,
     frame: u64,
+    airports: Arc<AirportSet>,
 }
 
 impl TileCache {
@@ -104,8 +106,8 @@ impl TileCache {
         }
     }
 
-    /// Terrain height (MSL metres) under a point, from the most detailed tile loaded there.
-    pub fn ground_height(&self, lat: f64, lon: f64) -> Option<f64> {
+    /// The most detailed loaded tile under a point, and the point in its height grid's 0..1 space.
+    fn best(&self, lat: f64, lon: f64) -> Option<(&Ready, f64, f64)> {
         let root = TileKey::containing(lat, lon, 0);
         let mut best = self.ready(root)?;
         let mut k = root;
@@ -120,9 +122,20 @@ impl TileCache {
             }
         }
         let b = best.dem_key.bounds();
-        let u = (lon - b.w) / (b.e - b.w);
-        let v = (b.n - lat) / (b.n - b.s);
-        Some(best.dem.sample(u, v) as f64)
+        Some((best, (lon - b.w) / (b.e - b.w), (b.n - lat) / (b.n - b.s)))
+    }
+
+    /// Terrain height (MSL metres) under a point, from the most detailed tile loaded there, levelled around
+    /// airports exactly as the tile meshes are.
+    pub fn ground_height(&self, lat: f64, lon: f64) -> Option<f64> {
+        let (r, u, v) = self.best(lat, lon)?;
+        Some(self.airports.flatten(lat, lon, r.dem.sample(u, v) as f64))
+    }
+
+    /// Water fraction (0..1) under a point, if a tile is loaded there.
+    pub fn water(&self, lat: f64, lon: f64) -> Option<f32> {
+        let (r, u, v) = self.best(lat, lon)?;
+        Some(r.dem.water_at(u, v))
     }
 }
 
@@ -130,8 +143,26 @@ pub struct TilesPlugin;
 
 impl Plugin for TilesPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(TileSource::discover())
-            .init_resource::<TileCache>()
+        let source = TileSource::discover();
+        let airports = source
+            .root
+            .as_ref()
+            .map(|r| r.join("airports.json"))
+            .and_then(|p| match AirportSet::load(&p) {
+                Ok(set) => {
+                    info!("airports: {} from {}", set.list.len(), p.display());
+                    Some(set)
+                }
+                Err(e) => {
+                    warn!("no airports ({e}); run tools/airports/airports.py to add them");
+                    None
+                }
+            })
+            .unwrap_or_default();
+        let airports = Arc::new(airports);
+        app.insert_resource(source)
+            .insert_resource(Airports(airports.clone()))
+            .insert_resource(TileCache { airports, ..default() })
             .add_systems(Update, (finish_loads, select_tiles).chain().in_set(Frame::Place));
     }
 }
@@ -140,7 +171,13 @@ fn tile_path(root: &PathBuf, dir: &str, k: TileKey, ext: &str) -> PathBuf {
     root.join(dir).join(k.z.to_string()).join(k.x.to_string()).join(format!("{}.{ext}", k.y))
 }
 
-fn load(k: TileKey, root: Option<PathBuf>, own_dem: bool, inherited: Option<(Arc<Dem>, TileKey)>) -> Result<Loaded, String> {
+fn load(
+    k: TileKey,
+    root: Option<PathBuf>,
+    own_dem: bool,
+    inherited: Option<(Arc<Dem>, TileKey)>,
+    airports: Arc<AirportSet>,
+) -> Result<Loaded, String> {
     let (dem, dem_key, water) = if own_dem {
         let dem = match &root {
             Some(r) => {
@@ -167,7 +204,7 @@ fn load(k: TileKey, root: Option<PathBuf>, own_dem: bool, inherited: Option<(Arc
         }
         None => terrain::placeholder_image(k),
     };
-    let mesh = mesh::build(k, &dem, dem_key);
+    let mesh = mesh::build(k, &dem, dem_key, &airports);
     Ok(Loaded { mesh, image, water, dem, dem_key })
 }
 
@@ -345,6 +382,7 @@ fn select_tiles(
     want.sort_by(|a, b| a.0.z.cmp(&b.0.z).then(a.1.total_cmp(&b.1)));
     let mut in_flight = cache.entries.values().filter(|e| matches!(e.slot, Slot::Loading(_))).count();
     let pool = AsyncComputeTaskPool::get();
+    let airports = cache.airports.clone();
     for (k, _) in want {
         if in_flight >= MAX_IN_FLIGHT {
             break;
@@ -359,7 +397,8 @@ fn select_tiles(
             k.parent().and_then(|p| cache.ready(p)).map(|r| (r.dem.clone(), r.dem_key))
         };
         let root = source.root.clone();
-        let task = pool.spawn(async move { load(k, root, own, inherited) });
+        let airports = airports.clone();
+        let task = pool.spawn(async move { load(k, root, own, inherited, airports) });
         cache.entries.insert(k, Entry { slot: Slot::Loading(task), last_used: frame });
         in_flight += 1;
     }

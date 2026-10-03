@@ -10,6 +10,7 @@ use crate::origin::Frame;
 #[derive(Resource, Default)]
 pub struct Controls {
     pub input: flight::Input,
+    pub brake: bool,
     held: [f64; 3],
     sign: [f64; 3],
 }
@@ -53,6 +54,7 @@ fn read_controls(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, mut c: ResMut
         yaw: out[2],
         throttle: axis(&keys, &[KeyE, ShiftLeft, ShiftRight], &[KeyQ]),
     };
+    c.brake = keys.pressed(Space);
 }
 
 fn fullscreen(keys: Res<ButtonInput<KeyCode>>, mut windows: Query<&mut Window, With<PrimaryWindow>>) {

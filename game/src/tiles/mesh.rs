@@ -5,6 +5,7 @@ use bevy::math::DVec3;
 
 use super::format::Dem;
 use super::key::TileKey;
+use crate::airports::AirportSet;
 use crate::geo;
 
 pub const GRID: usize = 65;
@@ -25,8 +26,9 @@ pub struct TileMeshData {
     pub max_h: f32,
 }
 
-/// Heights for `key` come from `dem`, which belongs to `dem_key` (the tile itself or an ancestor).
-pub fn build(key: TileKey, dem: &Dem, dem_key: TileKey) -> TileMeshData {
+/// Heights for `key` come from `dem`, which belongs to `dem_key` (the tile itself or an ancestor), levelled
+/// around airports.
+pub fn build(key: TileKey, dem: &Dem, dem_key: TileKey, airports: &AirportSet) -> TileMeshData {
     let b = key.bounds();
     let (du0, dv0, ds) = key.rect_in(dem_key);
     let (clat, clon) = key.center();
@@ -34,7 +36,10 @@ pub fn build(key: TileKey, dem: &Dem, dem_key: TileKey) -> TileMeshData {
     let size = key.size_deg();
     let step = size / (GRID - 1) as f64;
     // heights anywhere, in this tile's 0..1 space (may reach outside it for normals; the DEM clamps)
-    let h_at = |u: f64, v: f64| dem.sample(du0 + u * ds, dv0 + v * ds) as f64;
+    let h_at = |u: f64, v: f64| {
+        let h = dem.sample(du0 + u * ds, dv0 + v * ds) as f64;
+        airports.flatten(b.n - v * size, b.w + u * size, h)
+    };
 
     let anchor_x = ((clon * geo::metres_per_deg(clat).0) / DETAIL_PERIOD).floor() * DETAIL_PERIOD;
     let anchor_y = ((clat * M_PER_DEG_LAT) / DETAIL_PERIOD).floor() * DETAIL_PERIOD;
@@ -130,7 +135,7 @@ mod tests {
     #[test]
     fn flat_tile_sits_on_the_ellipsoid() {
         let k = TileKey::containing(37.62, -122.38, 12);
-        let m = build(k, &Dem::flat(0.0, 0), k.ancestor_at(0));
+        let m = build(k, &Dem::flat(0.0, 0), k.ancestor_at(0), &AirportSet::default());
         assert_eq!(m.positions.len(), GRID * GRID + 4 * GRID);
         let b = k.bounds();
         let nw = DVec3::from(m.positions[0].map(|v| v as f64)) + m.center;
@@ -147,7 +152,7 @@ mod tests {
         let a = TileKey::containing(37.62, -122.38, 14);
         let b = TileKey::new(a.z, a.x + 1, a.y);
         let dem = Dem::flat(10.0, 0);
-        let (ma, mb) = (build(a, &dem, a), build(b, &dem, b));
+        let (ma, mb) = (build(a, &dem, a, &AirportSet::default()), build(b, &dem, b, &AirportSet::default()));
         for j in 0..GRID {
             let pa = DVec3::from(ma.positions[j * GRID + GRID - 1].map(|v| v as f64)) + ma.center;
             let pb = DVec3::from(mb.positions[j * GRID].map(|v| v as f64)) + mb.center;

@@ -8,3 +8,4 @@ game/target
 tools/tilegen/cache/
 __pycache__
 .pytest_cache
+tools/airports/cache/

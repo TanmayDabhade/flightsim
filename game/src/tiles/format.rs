@@ -88,6 +88,14 @@ impl Dem {
         Ok(Self { n, heights, m, water })
     }
 
+    /// Water fraction (0..1) of the mask pixel containing (u, v).
+    pub fn water_at(&self, u: f64, v: f64) -> f32 {
+        let m = self.m as f64;
+        let x = ((u * m).floor().max(0.0) as usize).min(self.m - 1);
+        let y = ((v * m).floor().max(0.0) as usize).min(self.m - 1);
+        self.water[y * self.m + x] as f32 / 255.0
+    }
+
     /// Bilinear height at (u, v) in this tile's 0..1 space (u east, v south); clamped to the tile.
     pub fn sample(&self, u: f64, v: f64) -> f32 {
         let f = (self.n - 1) as f64;

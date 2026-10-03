@@ -1,6 +1,7 @@
 //! Circuit: a native jet flight game on a round, streamed Earth. Bevy renders through wgpu, which on macOS
 //! means Metal; the startup log prints the adapter (look for `backend: Metal`).
 
+mod airports;
 mod camera;
 mod flight;
 mod geo;
@@ -33,7 +34,8 @@ fn main() {
             camera::CameraPlugin,
             sky::SkyPlugin,
             terrain::TerrainPlugin,
-            tiles::TilesPlugin,
+            tiles::TilesPlugin, // loads the airports too: they shape the terrain
+            airports::AirportsPlugin,
             jet::JetPlugin,
             hud::HudPlugin,
         ))
