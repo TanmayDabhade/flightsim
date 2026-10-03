@@ -76,17 +76,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let wuv = in.uv * params.water_rect.zw + params.water_rect.xy;
     let w = smoothstep(0.35, 0.65, textureSample(water_tex, water_smp, wuv).r);
     let tm = globals.time;
-    let r1 = ripples(uvm, 512.0, vec2<f32>(0.0049, 0.0018), tm, 0.55);
-    let r2 = ripples(uvm, 128.0, vec2<f32>(-0.0041, 0.0093), tm, 0.8);
-    let r3 = ripples(uvm, 32.0, vec2<f32>(0.0215, -0.0068), tm, 0.6);
-    let s = r1.xy + r2.xy + r3.xy;
+    let w1 = ripples(uvm, 512.0, vec2<f32>(0.0049, 0.0018), tm, 0.55);
+    let w2 = ripples(uvm, 128.0, vec2<f32>(-0.0041, 0.0093), tm, 0.8);
+    let w3 = ripples(uvm, 32.0, vec2<f32>(0.0215, -0.0068), tm, 0.6);
+    let s = w1.xy + w2.xy + w3.xy;
     let nw = normalize(n0 - t * s.x + b * s.y);
     n = normalize(mix(n, nw, w));
     // turbid bay water: mostly a deep blue-green, keeping a little of the photo's tone so channels still read
     color = mix(color, mix(vec3<f32>(0.012, 0.032, 0.04), base * 0.5, 0.3), w);
     // roughness: glassy up close; far away the ripples the mips averaged out widen the sun's glint instead
     let a0 = 0.05 * 0.05;
-    let wr = sqrt(sqrt(a0 * a0 + 2.0 * (r1.z + r2.z + r3.z)));
+    let wr = sqrt(sqrt(a0 * a0 + 2.0 * (w1.z + w2.z + w3.z)));
 
     pbr_input.N = n;
     pbr_input.material.base_color = vec4<f32>(color, 1.0);
