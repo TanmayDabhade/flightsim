@@ -3,17 +3,24 @@
 
 mod airports;
 mod camera;
+mod canvas;
+mod efb;
 mod flight;
+mod game;
 mod geo;
 mod geom;
 mod hud;
 mod input;
 mod jet;
+mod menu;
 mod origin;
+mod plan;
 mod sim;
 mod sky;
+mod taxi;
 mod terrain;
 mod tiles;
+mod ui;
 
 use bevy::prelude::*;
 
@@ -28,16 +35,23 @@ fn main() {
             ..default()
         }))
         .add_plugins((
+            ui::UiKitPlugin,
             origin::OriginPlugin,
+            game::GamePlugin,
             sim::SimPlugin, // inserts the render origin and jet pose the others start from
             input::InputPlugin,
             camera::CameraPlugin,
             sky::SkyPlugin,
             terrain::TerrainPlugin,
             tiles::TilesPlugin, // loads the airports too: they shape the terrain
+        ))
+        .add_plugins((
             airports::AirportsPlugin,
+            taxi::TaxiPlugin,
             jet::JetPlugin,
             hud::HudPlugin,
+            menu::MenuPlugin,
+            efb::EfbPlugin,
         ))
         .run();
 }

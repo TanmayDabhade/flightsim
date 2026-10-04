@@ -7,12 +7,20 @@ use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode};
 use crate::flight;
 use crate::origin::Frame;
 
-#[derive(Resource, Default)]
+#[derive(Resource)]
 pub struct Controls {
     pub input: flight::Input,
     pub brake: bool,
+    /// Stick sensitivity (0.3..2): scales both the deflection and how fast a held key ramps up.
+    pub sens: f64,
     held: [f64; 3],
     sign: [f64; 3],
+}
+
+impl Default for Controls {
+    fn default() -> Self {
+        Self { input: flight::Input::default(), brake: false, sens: 1.0, held: [0.0; 3], sign: [0.0; 3] }
+    }
 }
 
 pub struct InputPlugin;
@@ -36,7 +44,7 @@ fn read_controls(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, mut c: ResMut
         axis(&keys, &[KeyX], &[KeyZ]),
     ];
     let fine = if keys.any_pressed([AltLeft, AltRight]) { 0.4 } else { 1.0 };
-    let ramp = 0.55;
+    let ramp = 0.55 / c.sens;
     let mut out = [0.0; 3];
     for a in 0..3 {
         if raw[a] != c.sign[a] {
@@ -46,7 +54,7 @@ fn read_controls(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, mut c: ResMut
         if raw[a] != 0.0 {
             c.held[a] += dt;
         }
-        out[a] = raw[a] * (0.3 + c.held[a] / ramp).min(1.0) * fine;
+        out[a] = raw[a] * (0.3 + c.held[a] / ramp).min(1.0) * c.sens * fine;
     }
     c.input = flight::Input {
         pitch: out[0],

@@ -18,6 +18,7 @@ use crate::geo;
 use crate::origin::{Frame, RenderOrigin};
 use crate::sim::{JetPose, Sim};
 use crate::tiles::TileCache;
+use crate::ui::PointerOverUi;
 
 const FOV_DEG: f32 = 60.0;
 const CHASE_DIST: f64 = 22.0;
@@ -59,6 +60,10 @@ struct Chase {
     pitch: f64,
     dist: f64,
     off: DVec3,
+    /// Last frame's jet position, to notice restarts (a jump) and snap behind instead of swinging across.
+    last: DVec3,
+    /// When the left button last went down, for double-click.
+    clicked: f64,
 }
 
 pub struct CameraPlugin;
@@ -67,7 +72,7 @@ impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
         let pos = app.world().resource::<JetPose>().pos;
         app.insert_resource(CameraView { ecef: pos, target: pos, up: DVec3::Z, fov_y: FOV_DEG.to_radians(), height_px: 900.0 })
-            .insert_resource(Chase { heading: 0.0, climb: 0.0, init: true, free: false, yaw: 0.0, pitch: 0.2, dist: CHASE_DIST, off: DVec3::ZERO })
+            .insert_resource(Chase { heading: 0.0, climb: 0.0, init: true, free: false, yaw: 0.0, pitch: 0.2, dist: CHASE_DIST, off: DVec3::ZERO, last: pos, clicked: -1.0 })
             .add_systems(Startup, spawn_camera)
             .add_systems(Update, mouse.in_set(Frame::Input))
             .add_systems(Update, follow.in_set(Frame::Follow).after(crate::sim::follow))
@@ -110,18 +115,34 @@ fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mouse(
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
+    over_ui: Res<PointerOverUi>,
+    time: Res<Time<Real>>,
+    mut dragging: Local<bool>,
     mut chase: ResMut<Chase>,
 ) {
     if keys.just_pressed(KeyCode::KeyC) {
         chase.free = false;
         chase.dist = CHASE_DIST;
     }
-    if buttons.pressed(MouseButton::Left) && motion.delta != Vec2::ZERO {
+    // drags only count when they start over the 3-D view, not over a panel or button
+    if buttons.just_pressed(MouseButton::Left) {
+        *dragging = !over_ui.0;
+        let now = time.elapsed_secs_f64();
+        if *dragging && now - chase.clicked < 0.35 {
+            chase.free = false; // double-click: lock behind the jet again
+        }
+        chase.clicked = now;
+    }
+    if !buttons.pressed(MouseButton::Left) {
+        *dragging = false;
+    }
+    if *dragging && motion.delta != Vec2::ZERO {
         if !chase.free {
             chase.free = true;
             chase.yaw = 0.0;
@@ -130,7 +151,7 @@ fn mouse(
         chase.yaw -= motion.delta.x as f64 * 0.005;
         chase.pitch = (chase.pitch + motion.delta.y as f64 * 0.005).clamp(-1.2, 1.4);
     }
-    if scroll.delta.y != 0.0 {
+    if scroll.delta.y != 0.0 && !over_ui.0 {
         chase.dist = (chase.dist * (-(scroll.delta.y as f64) * 0.08).exp()).clamp(8.0, 250.0);
     }
 }
@@ -144,6 +165,11 @@ fn follow(
     mut view: ResMut<CameraView>,
 ) {
     let dt = time.delta_secs_f64();
+    if pose.pos.distance(chase.last) > 300.0 {
+        chase.init = true;
+        chase.free = false;
+    }
+    chase.last = pose.pos;
     let g = geo::from_ecef(pose.pos);
     let m = geo::ecef_to_local(g.lat, g.lon);
     let to_ecef = m.transpose();

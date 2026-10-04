@@ -60,6 +60,16 @@ struct AirportJson {
     aprons: Vec<PolyJson>,
     #[serde(default)]
     buildings: Vec<BuildingJson>,
+    #[serde(default)]
+    stands: Vec<StandJson>,
+}
+
+#[derive(Deserialize)]
+struct StandJson {
+    #[serde(rename = "ref", default)]
+    id: String,
+    lat: f64,
+    lon: f64,
 }
 
 #[derive(Deserialize)]
@@ -126,16 +136,51 @@ impl Runway {
     pub fn dir(&self, i: usize) -> DVec2 {
         (self.ends[1 - i].pos - self.ends[i].pos) / self.length.max(1e-6)
     }
+
+    /// Where landings on end `i` start: the threshold, moved along by any displacement.
+    pub fn threshold(&self, i: usize) -> DVec2 {
+        self.ends[i].pos + self.dir(i) * self.ends[i].disp
+    }
+
+    /// Magnetic-free true heading (degrees) of a landing or take-off on end `i`.
+    pub fn heading_deg(&self, i: usize) -> f64 {
+        let d = self.dir(i);
+        (d.x.atan2(d.y).to_degrees() + 360.0) % 360.0
+    }
+
+    /// (along from end 0, offset right of the centreline) for a point in the airport frame.
+    pub fn frame(&self, p: DVec2) -> (f64, f64) {
+        let d = self.dir(0);
+        let q = p - self.ends[0].pos;
+        (q.dot(d), cross(q, d))
+    }
+
+    pub fn contains(&self, p: DVec2) -> bool {
+        let (s, t) = self.frame(p);
+        s >= 0.0 && s <= self.length && t.abs() <= self.width * 0.5
+    }
+
+    /// Both idents, "10L/28R".
+    pub fn name(&self) -> String {
+        format!("{}/{}", self.ends[0].ident, self.ends[1].ident)
+    }
+}
+
+/// A parking stand or gate.
+#[derive(Clone, Debug)]
+pub struct Stand {
+    pub id: String,
+    pub pos: DVec2,
 }
 
 #[derive(Clone, Debug)]
-struct Poly {
-    ring: Vec<DVec2>,
-    tris: Vec<u32>,
+pub struct Poly {
+    pub ring: Vec<DVec2>,
+    pub tris: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub enum Kind {
     Terminal,
     Hangar,
     Tower,
@@ -143,16 +188,16 @@ enum Kind {
 }
 
 #[derive(Clone, Debug)]
-struct Building {
-    kind: Kind,
-    height: f64,
-    poly: Poly,
+pub struct Building {
+    pub kind: Kind,
+    pub height: f64,
+    pub poly: Poly,
 }
 
 #[derive(Clone, Debug)]
-struct Taxiway {
-    width: f64,
-    pts: Vec<DVec2>,
+pub struct Taxiway {
+    pub width: f64,
+    pub pts: Vec<DVec2>,
 }
 
 /// Something that flattens the ground: pavement (which wheels can roll on) or a building footprint.
@@ -167,6 +212,8 @@ enum Shape {
 struct Prim {
     shape: Shape,
     pave: Option<Pave>,
+    /// Buildings: roof height above field elevation.
+    height: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -179,9 +226,10 @@ pub struct Airport {
     m_lon: f64,
     m_lat: f64,
     pub runways: Vec<Runway>,
-    taxiways: Vec<Taxiway>,
-    aprons: Vec<Poly>,
-    buildings: Vec<Building>,
+    pub taxiways: Vec<Taxiway>,
+    pub aprons: Vec<Poly>,
+    pub buildings: Vec<Building>,
+    pub stands: Vec<Stand>,
     prims: Vec<Prim>,
     /// Uniform grid over the airport (expanded by `REACH`): the prims that matter in each cell.
     grid_min: DVec2,
@@ -308,22 +356,41 @@ impl Airport {
             })
             .filter(|b| valid(&b.poly))
             .collect();
+        let mut stands: Vec<Stand> = j
+            .stands
+            .iter()
+            .enumerate()
+            .map(|(i, st)| Stand {
+                id: if st.id.trim().is_empty() { format!("S{}", i + 1) } else { st.id.trim().to_string() },
+                pos: local(st.lon, st.lat),
+            })
+            .collect();
+        if stands.is_empty() {
+            // no stands mapped: park in the middle of each sizeable apron instead
+            for a in &aprons {
+                let area = a.ring.iter().zip(a.ring.iter().cycle().skip(1)).map(|(p, q)| cross(*p, *q)).sum::<f64>() * 0.5;
+                let c = a.ring.iter().fold(DVec2::ZERO, |s, p| s + *p) / a.ring.len() as f64;
+                if area > 2000.0 && point_in(c, &a.ring) {
+                    stands.push(Stand { id: format!("R{}", stands.len() + 1), pos: c });
+                }
+            }
+        }
 
         let mut prims = vec![];
         for r in &runways {
             let dir = r.dir(0);
-            prims.push(Prim { shape: Shape::Rect { a: r.ends[0].pos, dir, len: r.length, hw: r.width * 0.5 }, pave: Some(Pave::Runway) });
+            prims.push(Prim { shape: Shape::Rect { a: r.ends[0].pos, dir, len: r.length, hw: r.width * 0.5 }, pave: Some(Pave::Runway), height: 0.0 });
         }
         for t in &taxiways {
             for w in t.pts.windows(2) {
-                prims.push(Prim { shape: Shape::Seg { a: w[0], b: w[1], hw: t.width * 0.5 }, pave: Some(Pave::Taxiway) });
+                prims.push(Prim { shape: Shape::Seg { a: w[0], b: w[1], hw: t.width * 0.5 }, pave: Some(Pave::Taxiway), height: 0.0 });
             }
         }
         for a in &aprons {
-            prims.push(Prim { shape: Shape::Poly { ring: a.ring.clone() }, pave: Some(Pave::Apron) });
+            prims.push(Prim { shape: Shape::Poly { ring: a.ring.clone() }, pave: Some(Pave::Apron), height: 0.0 });
         }
         for b in &buildings {
-            prims.push(Prim { shape: Shape::Poly { ring: b.poly.ring.clone() }, pave: None });
+            prims.push(Prim { shape: Shape::Poly { ring: b.poly.ring.clone() }, pave: None, height: b.height });
         }
 
         let (mut lo, mut hi) = (DVec2::splat(-1.0), DVec2::splat(1.0));
@@ -359,6 +426,7 @@ impl Airport {
             taxiways,
             aprons,
             buildings,
+            stands,
             prims,
             grid_min: lo,
             grid_n: (nx, ny),
@@ -411,6 +479,41 @@ impl Airport {
             }
         }
         (d, pave)
+    }
+
+    /// Roof height (MSL) of a building under the point, if any.
+    fn building_top(&self, p: DVec2) -> Option<f64> {
+        let ids = self.cell(p)?;
+        ids.iter()
+            .map(|&i| &self.prims[i as usize])
+            .filter(|prim| prim.pave.is_none() && prim.shape.dist(p) == 0.0)
+            .map(|prim| self.elev + prim.height)
+            .reduce(f64::max)
+    }
+
+    /// The runway containing a point: (runway index).
+    pub fn runway_at(&self, p: DVec2) -> Option<usize> {
+        self.runways.iter().position(|r| r.contains(p))
+    }
+
+    /// The default departure: the longest runway, from the end that takes off most nearly into the Bay
+    /// Area's prevailing westerly wind.
+    pub fn departure_end(&self) -> Option<(usize, usize)> {
+        let ri = (0..self.runways.len()).max_by(|&a, &b| self.runways[a].length.total_cmp(&self.runways[b].length))?;
+        let r = &self.runways[ri];
+        let into_wind = |e: usize| -r.dir(e).x + 0.3 * r.dir(e).y; // toward the west, a little north
+        Some((ri, if into_wind(0) >= into_wind(1) { 0 } else { 1 }))
+    }
+
+    /// Bounds of everything drawn, in the airport frame (min, max).
+    pub fn extent(&self) -> (DVec2, DVec2) {
+        let (mut lo, mut hi) = (DVec2::splat(-200.0), DVec2::splat(200.0));
+        for p in &self.prims {
+            let (a, b) = p.shape.bounds();
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
+        (lo, hi)
     }
 
     pub fn nearest_end(&self, p: DVec2, heading_deg: f64) -> Option<(usize, usize)> {
@@ -472,6 +575,11 @@ impl AirportSet {
             }
         }
         None
+    }
+
+    /// Roof height (MSL) of any airport building under a point.
+    pub fn building_top(&self, lat: f64, lon: f64) -> Option<f64> {
+        self.list.iter().filter(|ap| ap.covers(lat, lon)).find_map(|ap| ap.building_top(ap.local(lat, lon)))
     }
 
     /// The closest airport to a point (by reference point) and its distance in metres.

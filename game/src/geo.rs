@@ -1,7 +1,7 @@
 //! WGS84 ellipsoid maths. The ellipsoid surface is treated as mean sea level.
 //! Angles in degrees, lengths in metres, ECEF = Earth-centred, Earth-fixed.
 
-use bevy::math::{DMat3, DVec3};
+use bevy::math::{DMat3, DVec2, DVec3};
 
 pub const A: f64 = 6_378_137.0;
 pub const F: f64 = 1.0 / 298.257_223_563;
@@ -62,6 +62,34 @@ pub fn metres_per_deg(lat: f64) -> (f64, f64) {
     (m_lon, m_lat)
 }
 
+/// Flat-earth offset (metres east, north) of (lat, lon) from (lat0, lon0); good to a few tens of km.
+pub fn offset_en(lat0: f64, lon0: f64, lat: f64, lon: f64) -> DVec2 {
+    let (m_lon, m_lat) = metres_per_deg((lat0 + lat) * 0.5);
+    let mut dlon = lon - lon0;
+    if dlon > 180.0 {
+        dlon -= 360.0;
+    } else if dlon < -180.0 {
+        dlon += 360.0;
+    }
+    DVec2::new(dlon * m_lon, (lat - lat0) * m_lat)
+}
+
+/// The point `off` metres (east, north) from (lat0, lon0).
+pub fn add_en(lat0: f64, lon0: f64, off: DVec2) -> (f64, f64) {
+    let (m_lon, m_lat) = metres_per_deg(lat0);
+    (lat0 + off.y / m_lat, lon0 + off.x / m_lon)
+}
+
+pub fn distance_m(lat0: f64, lon0: f64, lat: f64, lon: f64) -> f64 {
+    offset_en(lat0, lon0, lat, lon).length()
+}
+
+/// True bearing (degrees, 0..360) from the first point to the second.
+pub fn bearing_deg(lat0: f64, lon0: f64, lat: f64, lon: f64) -> f64 {
+    let d = offset_en(lat0, lon0, lat, lon);
+    (d.x.atan2(d.y).to_degrees() + 360.0) % 360.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,6 +110,16 @@ mod tests {
             assert!((g.lon - lon).abs() < 1e-9);
             assert!((g.h - h).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn flat_offsets() {
+        let d = offset_en(37.6, -122.4, 37.61, -122.4);
+        assert!((d.y - 1110.0).abs() < 5.0 && d.x.abs() < 1e-9);
+        assert!((bearing_deg(37.6, -122.4, 37.6, -122.3) - 90.0).abs() < 1e-6);
+        let (lat, lon) = add_en(37.6, -122.4, DVec2::new(500.0, -300.0));
+        let back = offset_en(37.6, -122.4, lat, lon);
+        assert!((back - DVec2::new(500.0, -300.0)).length() < 0.5);
     }
 
     #[test]

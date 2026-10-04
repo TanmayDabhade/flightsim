@@ -13,7 +13,8 @@ counter-clockwise (seen from above) and come with a triangulation (`tris`, indic
         "runways":   [{"width", "ends": [{"ident", "lon", "lat", "disp"}, {...}]}],
         "taxiways":  [{"width", "pts": [[lon, lat], ...]}],
         "aprons":    [{"pts": [...], "tris": [...]}],
-        "buildings": [{"kind": "terminal|hangar|tower|other", "height", "pts": [...], "tris": [...]}]}]}
+        "buildings": [{"kind": "terminal|hangar|tower|other", "height", "pts": [...], "tris": [...]}],
+        "stands":    [{"ref", "lon", "lat"}]}]}
 """
 
 import argparse
@@ -207,9 +208,10 @@ def osm_features(ap, loc, bbox):
   relation["aeroway"~"^(apron|aerodrome|terminal)$"]({s},{w},{n},{e});
   way["building"]({s},{w},{n},{e});
   way["man_made"="tower"]["tower:type"="observation"]({s},{w},{n},{e});
+  node["aeroway"~"^(parking_position|gate)$"]({s},{w},{n},{e});
 );
 out tags geom;"""
-    body = fetch(OVERPASS, urllib.parse.urlencode({"data": q}).encode(), cache_name=f"osm_{ap['ident']}.json")
+    body = fetch(OVERPASS, urllib.parse.urlencode({"data": q}).encode(), cache_name=f"osm2_{ap['ident']}.json")
     els = json.loads(body)["elements"]
 
     # the aerodrome outline nearest the airport's reference point decides which buildings belong to it
@@ -229,10 +231,15 @@ out tags geom;"""
             return any(point_in((cx, cy), f) for f in near_fences)
         return math.hypot(cx, cy) < 2500
 
-    taxiways, aprons, buildings = [], [], []
+    taxiways, aprons, buildings, stands = [], [], [], []
     for el in els:
         t = el.get("tags", {})
         aw = t.get("aeroway")
+        if el["type"] == "node":
+            if aw in ("parking_position", "gate") and on_field([loc.xy(el["lon"], el["lat"])]):
+                ref = t.get("ref") or t.get("name") or ""
+                stands.append({"ref": ref[:8], "lon": round(el["lon"], 7), "lat": round(el["lat"], 7)})
+            continue
         if el["type"] == "way" and aw == "taxiway":
             g = el.get("geometry") or []
             pts = [[round(p["lon"], 7), round(p["lat"], 7)] for p in g]
@@ -262,7 +269,13 @@ out tags geom;"""
                 p = polygon(g, loc)
                 if p and on_field([loc.xy(*q) for q in p[0]]):
                     buildings.append({"kind": kind, "height": round(min(h, 120.0), 1), "pts": p[0], "tris": p[1]})
-    return taxiways, aprons, buildings
+    # a gate and its parking position are often both mapped a few metres apart: keep one
+    kept = []
+    for st in stands:
+        p = loc.xy(st["lon"], st["lat"])
+        if all(math.hypot(p[0] - q[0], p[1] - q[1]) > 15 for q in (loc.xy(k["lon"], k["lat"]) for k in kept)):
+            kept.append(st)
+    return taxiways, aprons, buildings, kept
 
 
 # ---------- main ----------
@@ -312,6 +325,7 @@ def main():
             "taxiways": [],
             "aprons": [],
             "buildings": [],
+            "stands": [],
         }
         for r in rws:
             ends = []
@@ -333,15 +347,15 @@ def main():
             lons = [e["lon"] for r in airport["runways"] for e in r["ends"]] + [airport["lon"]]
             pad_lat, pad_lon = 1200 / loc.my, 1200 / loc.mx
             bbox = (min(lats) - pad_lat, min(lons) - pad_lon, max(lats) + pad_lat, max(lons) + pad_lon)
-            cached = (CACHE / f"osm_{airport['ident']}.json").exists()
+            cached = (CACHE / f"osm2_{airport['ident']}.json").exists()
             print(f"[{i + 1}/{len(out)}] {airport['ident']} {airport['name']}", file=sys.stderr)
             try:
-                tw, apr, bld = osm_features(airport, loc, bbox)
+                tw, apr, bld, stands = osm_features(airport, loc, bbox)
             except Exception as e:
                 print(f"  OSM failed ({e}); runways only", file=sys.stderr)
                 continue
-            airport["taxiways"], airport["aprons"], airport["buildings"] = tw, apr, bld
-            print(f"  {len(tw)} taxiways, {len(apr)} aprons, {len(bld)} buildings", file=sys.stderr)
+            airport["taxiways"], airport["aprons"], airport["buildings"], airport["stands"] = tw, apr, bld, stands
+            print(f"  {len(tw)} taxiways, {len(apr)} aprons, {len(bld)} buildings, {len(stands)} stands", file=sys.stderr)
             if not cached:
                 time.sleep(2)  # be polite to the public Overpass server
 
