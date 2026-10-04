@@ -309,7 +309,8 @@ pub fn airport_diagram(cv: &mut Canvas, ap: &Airport) {
     let span = hi - lo;
     let sc = ((cv.w as f64 - 2.0 * pad) / span.x).min((cv.h as f64 - 2.0 * pad) / span.y);
     let mid = (lo + hi) * 0.5;
-    let p = |q: bevy::math::DVec2| Vec2::new((cv.w as f64 * 0.5 + (q.x - mid.x) * sc) as f32, (cv.h as f64 * 0.5 - (q.y - mid.y) * sc) as f32);
+    let (cw, ch) = (cv.w as f64, cv.h as f64);
+    let p = move |q: bevy::math::DVec2| Vec2::new((cw * 0.5 + (q.x - mid.x) * sc) as f32, (ch * 0.5 - (q.y - mid.y) * sc) as f32);
     let grey = hex(0x8b9096, 255);
     for a in &ap.aprons {
         let pts: Vec<Vec2> = a.ring.iter().map(|q| p(*q)).collect();
