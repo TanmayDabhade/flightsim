@@ -7,6 +7,7 @@ use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 
 use crate::geom::{airfoil_surface, cone_z, hemisphere, loft, prism, section, station_at, tube, MeshBuf, Station};
+use crate::aircraft::Class;
 use crate::origin::{Frame, RenderOrigin};
 use crate::sim::{JetPose, Sim};
 
@@ -353,8 +354,10 @@ fn animate(
 ) {
     let s = &sim.fs;
     let (elev, ail, rud) = (s.elev as f32, s.ail as f32, s.rud as f32);
-    let th = if sim.crashed { 0.0 } else { s.throttle as f32 };
-    let ab = ((th - 0.9) / 0.1).max(0.0);
+    // until each type has its own model (glTF, piece 3), the props fly this one without a jet exhaust
+    let jet = s.ac.class == Class::Jet;
+    let th = if sim.crashed || !jet { 0.0 } else { s.throttle as f32 };
+    let ab = if s.ac.afterburner() { ((th - 0.9) / 0.1).max(0.0) } else { 0.0 };
     let t = time.elapsed_secs();
     let flick = 0.92 + 0.16 * (t * 37.0).sin().abs();
     let strobe = t % 1.2 < 0.06;

@@ -1,12 +1,13 @@
-//! Start menu and result card, ported from index.html / game.js: pick one of the real airports (with a diagram
-//! drawn from the same data the physics uses), a start position, the stick sensitivity, then fly. The card
+//! Start menu and result card, ported from index.html / game.js: pick an aircraft, one of the real airports (with
+//! a diagram drawn from the same data the physics uses), a start position, the stick sensitivity, then fly. The card
 //! comes up after a crash with "fly again" and "change airport".
 
 use bevy::prelude::*;
 
+use crate::aircraft;
 use crate::airports::{AirportSet, Airports};
 use crate::canvas::{airport_diagram, Canvas};
-use crate::game::{self, menu_order, short_name, Game, Screen, StartCtx, StartKind};
+use crate::game::{self, best_key, menu_order, short_name, Game, Screen, StartCtx, StartKind};
 use crate::ui::{self, button, glass, text, Fonts, AMBER, DIM, EDGE, INK, OK, SKY, WARN};
 
 const DIAGRAM: (usize, usize) = (480, 300);
@@ -19,6 +20,8 @@ struct CardRoot;
 
 #[derive(Component, Clone, Copy, PartialEq)]
 enum MenuBtn {
+    /// Index into aircraft::ALL.
+    Aircraft(usize),
     Airport(usize),
     Start(StartKind),
     SensDown,
@@ -39,6 +42,7 @@ enum MenuText {
     Best,
     Hint,
     Sens,
+    Keys,
     CardTitle,
     CardText,
 }
@@ -74,7 +78,7 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, airports: Res<Airports>, mut
                 .with_children(|h| {
                     h.spawn(text("Circuit", f.bold(64.0), INK));
                     h.spawn(text(
-                        "Choose a starting airport in the San Francisco Bay Area. Take off, climb above 300 ft, then land on any runway.",
+                        "Choose an aircraft and a starting airport in the San Francisco Bay Area. Take off, climb above 300 ft, then land on any runway.",
                         f.medium(18.0),
                         INK,
                     ));
@@ -82,6 +86,26 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, airports: Res<Airports>, mut
 
             root.spawn(Node { flex_direction: FlexDirection::Column, padding: UiRect::new(Val::Px(24.0), Val::Px(24.0), Val::ZERO, Val::Px(20.0)), row_gap: Val::Px(12.0), ..default() })
                 .with_children(|sheet| {
+                    // aircraft
+                    sheet
+                        .spawn(glass(Node { column_gap: Val::Px(6.0), padding: UiRect::all(Val::Px(10.0)), border_radius: BorderRadius::all(Val::Px(12.0)), ..default() }))
+                        .with_children(|row| {
+                            for (i, ac) in aircraft::ALL.iter().enumerate() {
+                                row.spawn((
+                                    Button,
+                                    MenuBtn::Aircraft(i),
+                                    Node { flex_direction: FlexDirection::Column, flex_grow: 1.0, flex_basis: Val::Px(0.0), padding: pad(12.0, 8.0), border: UiRect::all(Val::Px(1.0)), border_radius: BorderRadius::all(Val::Px(9.0)), row_gap: Val::Px(2.0), ..default() },
+                                    BackgroundColor(Color::NONE),
+                                    BorderColor::all(EDGE),
+                                    ui::Blocks,
+                                ))
+                                .with_children(|b| {
+                                    b.spawn(text(ac.name, f.bold(20.0), INK));
+                                    t_line(b, f, ac.blurb.into(), SKY);
+                                });
+                            }
+                        });
+
                     sheet.spawn(Node { column_gap: Val::Px(12.0), align_items: AlignItems::Stretch, ..default() }).with_children(|row| {
                         // airport grid
                         row.spawn(glass(Node {
@@ -144,7 +168,7 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, airports: Res<Airports>, mut
                             s.spawn(button(MenuBtn::SensUp, "+", f.semi(20.0), INK, Color::srgba(1.0, 1.0, 1.0, 0.08), pad(10.0, 4.0)));
                         });
                         foot.spawn(Node { flex_direction: FlexDirection::Column, flex_grow: 1.0, ..default() }).with_children(|c| {
-                            t_line(c, f, "S / W nose up / down · A D roll · Z X rudder · E Q throttle · G gear · V flaps".into(), DIM);
+                            c.spawn((text("", f.medium(14.0), DIM), MenuText::Keys));
                             t_line(c, f, "Space brakes · T tower · B flight bag · Up / Down pick airport · [ ] stick".into(), DIM);
                         });
                         foot.spawn(Node { column_gap: Val::Px(14.0), align_items: AlignItems::Center, ..default() }).with_children(|fly| {
@@ -192,6 +216,14 @@ fn press(q: Query<(&Interaction, &MenuBtn), Changed<Interaction>>, mut game: Res
             continue;
         }
         match *b {
+            MenuBtn::Aircraft(k) => {
+                let ac = aircraft::ALL[k];
+                if !std::ptr::eq(game.aircraft(), ac) {
+                    game.set_aircraft(ac);
+                    game.resumable = false;
+                    game::reset(&mut game, set, &mut ctx);
+                }
+            }
             MenuBtn::Airport(a) => {
                 if game.sel != a {
                     game.sel = a;
@@ -260,6 +292,8 @@ fn sync(
     for (b, inter, mut bg, mut border, kids) in &mut btns {
         let hover = *inter != Interaction::None;
         let (want_bg, want_border, label) = match *b {
+            MenuBtn::Aircraft(k) if std::ptr::eq(aircraft::ALL[k], game.aircraft()) => (Color::srgba(1.0, 0.71, 0.28, 0.16), AMBER, None),
+            MenuBtn::Aircraft(_) => (Color::NONE, if hover { SKY.with_alpha(0.55) } else { EDGE }, None),
             MenuBtn::Airport(i) if i == game.sel => (Color::srgba(1.0, 0.71, 0.28, 0.16), AMBER, None),
             MenuBtn::Airport(_) => (Color::NONE, if hover { SKY.with_alpha(0.55) } else { EDGE }, None),
             MenuBtn::Start(k) if k == game.start => (Color::srgba(1.0, 0.71, 0.28, 0.2), Color::NONE, Some(AMBER)),
@@ -294,15 +328,19 @@ fn sync(
                 let rws: Vec<String> = ap.runways.iter().map(|r| format!("{} ({:.0} ft)", r.name(), r.length * 3.280_84)).collect();
                 (format!("Runways {} · elevation {:.0} ft · {} stands", rws.join(", "), ap.elev * 3.280_84, ap.stands.len()), None)
             }
-            MenuText::Best => (
-                match game.bests.get(&ap.ident) {
-                    Some(b) => format!("Best landing here: {} ({} ft/min)", b.score, b.fpm),
-                    None => "No landing here yet".into(),
-                },
-                None,
-            ),
+            MenuText::Best => {
+                let ac = game.aircraft();
+                (
+                    match game.bests.get(&best_key(ac, &ap.ident)) {
+                        Some(b) => format!("Best {} landing here: {} ({} ft/min)", ac.short, b.score, b.fpm),
+                        None => format!("No {} landing here yet", ac.short),
+                    },
+                    None,
+                )
+            }
             MenuText::Hint => ((if game.resumable { "Esc to resume your flight." } else { "" }).into(), None),
             MenuText::Sens => (format!("{:.0}%", game.settings.sens * 100.0), None),
+            MenuText::Keys => (aircraft::menu_keys(game.aircraft()), None),
             MenuText::CardTitle => {
                 let good = game.card.as_ref().is_some_and(|c| c.good);
                 (game.card.as_ref().map(|c| c.title.clone()).unwrap_or_default(), Some(if good { OK } else { WARN }))

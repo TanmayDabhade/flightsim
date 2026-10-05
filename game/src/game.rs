@@ -9,20 +9,20 @@ use bevy::math::DVec2;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::aircraft::{self, Aircraft, Class, KT};
 use crate::airports::{AirportSet, Airports, Pave, PAVE_H};
-use crate::flight::{self, FLAP_NAMES};
+use crate::flight;
 use crate::geo;
 use crate::input::Controls;
 use crate::origin::Frame;
 use crate::plan::{self, Plan};
-use crate::sim::{surface, Sim, SimEvent, Surface, Under, GEAR_H};
+use crate::sim::{surface, Sim, SimEvent, Surface, Under};
 use crate::taxi::{TaxiGraphs, TaxiRoute};
 use crate::tiles::TileCache;
 
 pub const CALLSIGN: &str = "Circuit 1";
-/// T on final: this far before the aiming point, on the glide slope, at this speed.
+/// T on final: this far before the aiming point, on the glide slope, at the aircraft's approach speed.
 const FINAL_DIST: f64 = 8000.0;
-const APPROACH_SPEED: f64 = 72.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -97,15 +97,28 @@ pub struct Td {
     pub airport: usize,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Settings {
     pub sens: f64,
+    /// The aircraft's id (aircraft.rs); missing in files saved before there was a choice.
+    #[serde(default = "default_aircraft")]
+    pub aircraft: String,
+}
+
+fn default_aircraft() -> String {
+    aircraft::F18.id.into()
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { sens: 1.0 }
+        Self { sens: 1.0, aircraft: default_aircraft() }
     }
+}
+
+/// Where a best landing is kept: per aircraft and airport. The Hornet keeps the bare ident, so the records from
+/// before there was a choice of aircraft stay its own.
+pub fn best_key(ac: &Aircraft, ident: &str) -> String {
+    if std::ptr::eq(ac, &aircraft::F18) { ident.to_string() } else { format!("{}:{ident}", ac.id) }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
@@ -169,6 +182,16 @@ impl Game {
         if self.log.len() > 60 {
             self.log.remove(0);
         }
+    }
+
+    /// The aircraft chosen in the menu.
+    pub fn aircraft(&self) -> &'static Aircraft {
+        aircraft::by_id(&self.settings.aircraft)
+    }
+
+    pub fn set_aircraft(&mut self, ac: &'static Aircraft) {
+        self.settings.aircraft = ac.id.into();
+        save_json("settings.json", &self.settings);
     }
 
     pub fn set_sens(&mut self, v: f64, announce: bool) {
@@ -241,7 +264,7 @@ impl Plugin for GamePlugin {
 
 /// Before the airports load: the old open-water spawn over the Bay (the menu covers it).
 pub fn default_start() -> Sim {
-    Sim::airborne(37.585, -122.215, 1500.0, 315.0, 160.0, 0.03, 0.03, 0.62)
+    Sim::airborne(&aircraft::F18, 37.585, -122.215, 1500.0, 315.0, 160.0, 0.03, 0.03, 0.3)
 }
 
 /// Airports in menu order: the airline fields first, then by name.
@@ -278,6 +301,7 @@ pub struct StartCtx<'w> {
 pub fn reset(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
     let ai = game.sel;
     let ap = &set.list[ai];
+    let ac = game.aircraft();
     game.site = ai;
     game.atc = Atc::None;
     game.cleared = false;
@@ -309,27 +333,32 @@ pub fn reset(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
             let hdg = (d.x.atan2(d.y).to_degrees() + 360.0) % 360.0;
             let (lat, lon) = ap.geo_of(p);
             let surf = Surface { h: ground, under: Under::Pavement(Pave::Apron), airport: Some(ai), runway: None };
-            *ctx.sim = Sim::parked(lat, lon, ground, hdg, surf);
+            *ctx.sim = Sim::parked(ac, lat, lon, ground, hdg, surf);
             game.stand = Some((ai, si));
             taxi_out(game, set, ctx, false);
         }
         StartKind::Runway => {
             let (lat, lon) = ap.geo_of(r.threshold(end) + r.dir(end) * 20.0);
             let surf = Surface { h: ground, under: Under::Pavement(Pave::Runway), airport: Some(ai), runway: Some(rw) };
-            *ctx.sim = Sim::parked(lat, lon, ground, r.heading_deg(end), surf);
+            *ctx.sim = Sim::parked(ac, lat, lon, ground, r.heading_deg(end), surf);
             game.atc = Atc::Cleared;
             game.cleared = true;
         }
         StartKind::Approach => {
             // land the way you'd take off: into the wind
             let (lat, lon) = plan::on_centreline(ap, rw, end, FINAL_DIST);
-            let alt = ap.elev + PAVE_H + GEAR_H + FINAL_DIST * plan::GLIDE_DEG.to_radians().tan();
-            let mut sim = Sim::airborne(lat, lon, alt, r.heading_deg(end), APPROACH_SPEED, -0.03, -plan::GLIDE_DEG.to_radians(), 0.42);
+            let alt = ap.elev + PAVE_H + ac.gear_h + FINAL_DIST * plan::GLIDE_DEG.to_radians().tan();
+            let glide = plan::GLIDE_DEG.to_radians();
+            let speed = ac.approach_kt / KT;
+            // gear down, landing flaps, nose at the alpha for the approach speed, power for the glide path
+            let mut probe = flight::State::new(ac);
+            (probe.alt, probe.gear, probe.gear_pos) = (alt, true, 1.0);
+            flight::snap_flaps(&mut probe, ac.flaps.settings.len() - 1);
+            let (alpha, thr) = (flight::alpha_for(&probe, speed), flight::throttle_for(&probe, speed, -glide));
+            let mut sim = Sim::airborne(ac, lat, lon, alt, r.heading_deg(end), speed, alpha - glide, -glide, thr);
             sim.fs.gear = true;
             sim.fs.gear_pos = 1.0;
-            sim.fs.flap_sel = 2;
-            sim.fs.tef = 45.0;
-            sim.fs.lef = 12.0;
+            flight::snap_flaps(&mut sim.fs, ac.flaps.settings.len() - 1);
             sim.surf = surface(&ctx.cache, set, lat, lon);
             *ctx.sim = sim;
             game.atc = Atc::Airborne;
@@ -404,7 +433,8 @@ fn taxi_out(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx, announce: boo
     ctx.route.set(Some((dep.airport, pts)));
     new_plan(game, set);
     if announce {
-        game.radio(ground(set, dep.airport), format!("{CALLSIGN}, taxi to runway {name} via the green lights, hold short."), ctx.sim.time);
+        let ty = ctx.sim.fs.ac.radio;
+        game.radio(ground(set, dep.airport), format!("{CALLSIGN}, {ty}, taxi to runway {name} via the green lights, hold short."), ctx.sim.time);
     }
 }
 
@@ -438,12 +468,13 @@ pub fn tower_call(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
     if !ctx.sim.fs.on_ground {
         let g = ctx.sim.geo();
         let Some((i, _)) = set.nearest(g.lat, g.lon) else { return };
-        game.me(format!("{}, {CALLSIGN}, inbound, full stop.", tower(set, i)), t);
+        let ty = ctx.sim.fs.ac.radio;
+        game.me(format!("{}, {CALLSIGN}, {ty}, inbound, full stop.", tower(set, i)), t);
         let rwy = match &game.plan {
             Some(p) if p.dest == i => format!("runway {}", set.list[i].runways[p.arr.0].ends[p.arr.1].ident),
             _ => "any runway".into(),
         };
-        game.radio(tower(set, i), format!("{CALLSIGN}, cleared to land {rwy}. Wind calm."), t);
+        game.radio(tower(set, i), format!("{CALLSIGN}, {ty}, cleared to land {rwy}. Wind calm."), t);
         return;
     }
     if game.atc == Atc::TaxiOut && in_hold_zone(game, set, &ctx.sim) {
@@ -451,7 +482,7 @@ pub fn tower_call(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
         game.me(format!("Tower, {CALLSIGN}, holding short runway {name}, ready for departure."), t);
     } else if game.td.is_none() {
         let dest = game.plan_dest.filter(|&d| d != game.site).map(|d| format!(", IFR to {}", set.list[d].name)).unwrap_or_default();
-        game.me(format!("Ground, {CALLSIGN}, request taxi{dest}."), t);
+        game.me(format!("Ground, {CALLSIGN}, {}, request taxi{dest}.", ctx.sim.fs.ac.radio), t);
     }
     let Some(site) = airfield_here(set, &ctx.sim) else {
         game.radio("Tower", format!("{CALLSIGN}, you're not at an airfield we can see."), t);
@@ -492,10 +523,11 @@ fn landing_score(game: &mut Game, set: &AirportSet) -> String {
     let score = (1000.0 - td.fpm * 0.9 - td.off * 9.0).round().max(0.0) as i32;
     let grade = if fpm < 250 { "Butter-smooth landing" } else if fpm < 500 { "Smooth landing" } else if fpm < 750 { "Firm landing" } else { "Hard but safe landing" };
     let ap = &set.list[td.airport];
-    let prev = game.bests.get(&ap.ident).copied();
+    let key = best_key(game.aircraft(), &ap.ident);
+    let prev = game.bests.get(&key).copied();
     let mut note = "";
     if prev.is_none_or(|b| score > b.score) {
-        game.bests.insert(ap.ident.clone(), Best { score, fpm });
+        game.bests.insert(key, Best { score, fpm });
         save_json("bests.json", &game.bests);
         note = " New best here.";
     }
@@ -556,13 +588,14 @@ pub fn start_flight(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
     let t = 0.0;
     let site = game.site;
     let name = game.dep.map(|d| set.list[d.airport].runways[d.runway].ends[d.end].ident.clone()).unwrap_or_default();
+    let ty = ctx.sim.fs.ac.radio;
     match game.atc {
-        Atc::TaxiOut => game.radio(ground(set, site), format!("{CALLSIGN}, taxi to runway {name} via the green lights, hold short."), t),
-        Atc::Cleared => game.radio(tower(set, site), format!("{CALLSIGN}, runway {name}, cleared for takeoff."), t),
+        Atc::TaxiOut => game.radio(ground(set, site), format!("{CALLSIGN}, {ty}, taxi to runway {name} via the green lights, hold short."), t),
+        Atc::Cleared => game.radio(tower(set, site), format!("{CALLSIGN}, {ty}, runway {name}, cleared for takeoff."), t),
         Atc::Airborne => {
             let (rw, end) = game.plan.as_ref().map(|p| p.arr).unwrap_or((0, 0));
             let n = set.list[site].runways[rw].ends[end].ident.clone();
-            game.radio(tower(set, site), format!("{CALLSIGN}, cleared to land runway {n}. Wind calm."), t);
+            game.radio(tower(set, site), format!("{CALLSIGN}, {ty}, cleared to land runway {n}. Wind calm."), t);
         }
         _ => {}
     }
@@ -654,22 +687,39 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, mut game: ResMut<Game>, mut ctx: StartC
             if ctx.sim.crashed {
                 return;
             }
+            let ac = ctx.sim.fs.ac;
             if keys.just_pressed(KeyG) {
-                if ctx.sim.fs.on_ground && ctx.sim.fs.gear {
+                if !ac.retractable() {
+                    game.notice(format!("The {} has fixed gear.", ac.short));
+                } else if ctx.sim.fs.on_ground && ctx.sim.fs.gear {
                     game.notice("The gear stays down on the ground.");
                 } else {
                     ctx.sim.fs.gear = !ctx.sim.fs.gear;
                 }
             }
             if keys.just_pressed(KeyH) {
-                ctx.sim.fs.hook = !ctx.sim.fs.hook;
+                if ac.hook {
+                    ctx.sim.fs.hook = !ctx.sim.fs.hook;
+                } else {
+                    game.notice(format!("The {} has no tailhook.", ac.short));
+                }
             }
             if keys.just_pressed(KeyV) {
                 let fs = &mut ctx.sim.fs;
-                fs.flap_sel = (fs.flap_sel + 1) % FLAP_NAMES.len();
-                let warn = if fs.flap_sel > 0 && fs.speed > 250.0 / 1.944 { " (too fast: AUTO until below 250 kt)" } else { "" };
-                let msg = format!("Flaps {}{warn}", FLAP_NAMES[fs.flap_sel]);
-                game.notice(msg);
+                let settings = ac.flaps.settings;
+                if settings.len() == 1 {
+                    game.notice(format!("Flaps are automatic on the {}.", ac.short));
+                } else {
+                    fs.flap_sel = (fs.flap_sel + 1) % settings.len();
+                    let f = &settings[fs.flap_sel];
+                    let warn = if fs.speed * KT > f.vfe_kt {
+                        if ac.flaps.auto { format!(" (too fast: {} until below {:.0} kt)", settings[0].name, f.vfe_kt) } else { format!(" (too fast: slow below {:.0} kt)", f.vfe_kt) }
+                    } else {
+                        String::new()
+                    };
+                    let msg = format!("Flaps {}{warn}", f.name);
+                    game.notice(msg);
+                }
             }
             if keys.just_pressed(KeyT) {
                 tower_call(&mut game, set, &mut ctx);
@@ -829,18 +879,20 @@ pub fn task_text(game: &Game, set: &AirportSet, sim: &Sim) -> String {
             return "Full throttle: hold E or Shift.".into();
         }
         if sim.fs.speed < vr {
-            return format!("Rolling. At {:.0} kt, pull back with S.", vr * 1.944);
+            return format!("Rolling. At {:.0} kt, pull back with S.", vr * KT);
         }
         return "Pull back (S) to lift off.".into();
     }
     if sim.rollout {
         return "Slow down with Space, then exit the runway.".into();
     }
+    let ac = sim.fs.ac;
     if !sim.took_off {
-        return if sim.fs.gear {
+        return if ac.retractable() && sim.fs.gear {
             "Climb above 300 ft and raise the gear with G.".into()
         } else if sim.fs.flap_sel > 0 {
-            "Flaps to AUTO with V before 250 kt.".into()
+            let f = &ac.flaps.settings[sim.fs.flap_sel];
+            format!("Flaps to {} with V before {:.0} kt.", ac.flaps.settings[0].name, f.vfe_kt)
         } else {
             "Climb above 300 ft.".into()
         };
@@ -881,7 +933,7 @@ pub fn on_final(set: &AirportSet, sim: &Sim, max_along: f64, max_cross: f64, ali
                 if along < 0.0 || along > max_along || cross.abs() > max_cross {
                     continue;
                 }
-                let above = (g.h - GEAR_H - ap.elev) - along * plan::GLIDE_DEG.to_radians().tan();
+                let above = (g.h - sim.fs.ac.gear_h - ap.elev) - along * plan::GLIDE_DEG.to_radians().tan();
                 if best.as_ref().is_none_or(|b| along < b.along) {
                     best = Some(Final { airport: ai, runway: ri, end: e, along, cross, above });
                 }
@@ -928,33 +980,39 @@ pub fn warning(game: &Game, sim: &Sim, cache: &TileCache) -> (String, &'static s
         return (String::new(), "");
     }
     let s = &sim.fs;
+    let ac = s.ac;
     let agl = sim.agl();
     if !s.on_ground {
         let g = sim.geo();
         let v = sim.v_local();
         let ahead = geo::add_en(g.lat, g.lon, DVec2::new(v.x, -v.z) * 6.0);
         let terr = cache.ground_height(ahead.0, ahead.1).unwrap_or(0.0);
-        let w: Option<(&str, &'static str)> = if s.alpha > flight::ALPHA_STALL * 0.92 || s.speed < 42.0 - s.tef * 0.1 {
-            Some(("Stall. Push the nose down (W) and add throttle.", "STALL"))
+        let flap = &ac.flaps.settings[s.flap_sel.min(ac.flaps.settings.len() - 1)];
+        let over_g = ac.limits.g_max - if ac.class == Class::Jet { 0.5 } else { 0.0 };
+        let w: Option<(String, &'static str)> = if s.alpha > flight::stall_alpha(s) * 0.92 || s.speed < flight::stall_speed(s) * 1.05 {
+            Some(("Stall. Push the nose down (W) and add throttle.".into(), "STALL"))
         } else if terr > sim.surf.h + 25.0 && g.h < terr + 60.0 {
-            Some(("Terrain ahead. Pull up.", "PULL UP"))
+            Some(("Terrain ahead. Pull up.".into(), "PULL UP"))
         } else if agl < 60.0 && s.roll.abs() > 100f64.to_radians() {
-            Some(("Inverted and low. Roll upright.", "ROLL"))
-        } else if s.gload > 8.5 {
-            Some(("Over-G. Ease off the stick.", "OVER-G"))
-        } else if sim.took_off && !s.gear && agl < 55.0 && s.vs < 0.0 {
-            Some(("Gear up. Press G to lower it.", "GEAR"))
+            Some(("Inverted and low. Roll upright.".into(), "ROLL"))
+        } else if s.gload > over_g || s.gload < ac.limits.g_min {
+            Some(("Over-G. Ease off the stick.".into(), "OVER-G"))
+        } else if ac.retractable() && sim.took_off && !s.gear && agl < 55.0 && s.vs < 0.0 {
+            Some(("Gear up. Press G to lower it.".into(), "GEAR"))
         } else if agl < 18.0 && s.vs < -7.0 {
-            Some(("Sinking fast. Pull up.", "SINK RATE"))
+            Some(("Sinking fast. Pull up.".into(), "SINK RATE"))
         } else if agl < 12.0 && s.roll.abs() > 20f64.to_radians() {
-            Some(("Level the wings.", "WINGS"))
+            Some(("Level the wings.".into(), "WINGS"))
         } else if s.flap_sched {
-            Some(("Flaps blown back to AUTO above 250 kt. Set AUTO with V, or slow down.", "FLAP SCHED"))
+            let clean = ac.flaps.settings[0].name;
+            Some((format!("Flaps blown back to {clean} above {:.0} kt. Set {clean} with V, or slow down.", flap.vfe_kt), "FLAP SCHED"))
+        } else if !ac.flaps.auto && s.speed * KT > flap.vfe_kt {
+            Some((format!("Flap overspeed. Slow below {:.0} kt or raise the flaps with V.", flap.vfe_kt), "FLAPS"))
         } else {
             None
         };
         if let Some((t, h)) = w {
-            return (t.into(), h);
+            return (t, h);
         }
     } else if !sim.surf.on_runway() && s.speed > 16.0 {
         return ("Taxi slower, under 30 kt.".into(), "");
@@ -968,6 +1026,15 @@ pub fn warning(game: &Game, sim: &Sim, cache: &TileCache) -> (String, &'static s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_and_bests_per_aircraft() {
+        let old: Settings = serde_json::from_str(r#"{"sens": 0.8}"#).unwrap();
+        assert_eq!(old.aircraft, aircraft::F18.id, "files from before the choice fly the Hornet");
+        assert!(std::ptr::eq(aircraft::by_id(&old.aircraft), &aircraft::F18));
+        assert_eq!(best_key(&aircraft::F18, "KSFO"), "KSFO");
+        assert_eq!(best_key(&aircraft::C172, "KSFO"), "c172s:KSFO");
+    }
 
     #[test]
     fn short_names() {

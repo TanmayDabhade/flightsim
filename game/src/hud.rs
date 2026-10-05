@@ -1,6 +1,7 @@
 //! The flying HUD, ported from index.html / game.js: task line, speed and altitude tapes, the heading-up radar
 //! with its guidance line, warnings, the tower's radio lines, the landing report, the systems panel along the
-//! bottom and the key help. Text is only rewritten when it changes, so idle frames do no layout work.
+//! bottom and the key help (for the aircraft being flown). Text is only rewritten when it changes, so idle frames
+//! do no layout work.
 
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::math::{DVec2, Vec2};
@@ -9,7 +10,8 @@ use bevy::prelude::*;
 use crate::airports::{AirportSet, Airports};
 use crate::camera::RenderScale;
 use crate::canvas::{hex, paint_basemap, Basemap, Canvas};
-use crate::flight::{ALPHA_STALL, FLAP_NAMES};
+use crate::aircraft::{self, KT};
+use crate::flight;
 use crate::game::{self, Game, Screen};
 use crate::geo;
 use crate::input::Controls;
@@ -65,7 +67,12 @@ enum Field {
     Sens,
     Brk,
     Fps,
+    /// A line of the key help.
+    Key(usize),
 }
+
+/// Lines in the key help box (aircraft::keys_help).
+const KEY_LINES: usize = 7;
 
 #[derive(Resource)]
 struct Radar {
@@ -210,16 +217,8 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMut<Assets<Im
             // key help, bottom left
             root.spawn((KeysBox, glass(Node { flex_direction: FlexDirection::Column, padding: UiRect::axes(Val::Px(12.0), Val::Px(10.0)), row_gap: Val::Px(2.0), ..abs(Val::Px(16.0), auto, auto, Val::Px(70.0)) })))
                 .with_children(|k| {
-                    for line in [
-                        "S / Down  nose up    W / Up  nose down",
-                        "A D / Left Right  roll    Z X  rudder (steers on the ground)",
-                        "E or Shift  throttle up    Q  down (90%+ afterburner)",
-                        "G gear    V flaps    H hook    Space brakes    C camera",
-                        "T tower    B flight bag    [ ]  stick sensitivity    hold Alt for fine control",
-                        "Mouse: drag to look, wheel to zoom, double-click to lock behind",
-                        "R restart    Esc menu    M sound    F full screen    I hide this",
-                    ] {
-                        k.spawn(text(line, f.medium(14.0), INK));
+                    for i in 0..KEY_LINES {
+                        k.spawn((text("", f.medium(14.0), INK), Field::Key(i)));
                     }
                 });
         });
@@ -253,12 +252,14 @@ fn texts(
         if h == 0 { 360 } else { h }
     };
     let fps = diag.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
-    let hot = s.gload > 7.5 || s.alpha > ALPHA_STALL * 0.9;
+    let ac = s.ac;
+    let hot = s.gload > ac.limits.g_max - 1.5 || s.alpha > flight::stall_alpha(s) * 0.9;
     let braking = controls.brake && s.on_ground;
+    let help = aircraft::keys_help(ac);
     for (mut t, mut c, f) in &mut fields {
         let (v, col): (String, Option<Color>) = match *f {
             Field::Task => (if set.list.is_empty() { String::new() } else { game::task_text(&game, set, &sim) }, None),
-            Field::Spd => (format!("{:.0}", s.speed * 1.943_84), None),
+            Field::Spd => (format!("{:.0}", s.speed * KT), None),
             Field::GAoa => (format!("{:.1} G · AoA {:.0}°", s.gload, s.alpha.to_degrees()), Some(if hot { WARN } else { SKY })),
             Field::Bank => {
                 let b = s.roll.to_degrees();
@@ -276,26 +277,32 @@ fn texts(
             Field::RadioMsg(i) => (game.toasts.get(i).map(|(m, _)| m.msg.clone()).unwrap_or_default(), None),
             Field::ReportTitle => (game.report.as_ref().map(|r| r.0.clone()).unwrap_or_default(), None),
             Field::ReportText => (game.report.as_ref().map(|r| r.1.clone()).unwrap_or_default(), None),
-            Field::Thr => (format!("{:.0}%{}", s.throttle * 100.0, if s.throttle > 0.9 { " AB" } else { "" }), None),
+            Field::Thr => (format!("{:.0}%{}", s.throttle * 100.0, if ac.afterburner() && s.throttle > 0.9 { " AB" } else { "" }), None),
             Field::Hdg => (format!("{hdg:03}°"), None),
+            Field::Gear if !ac.retractable() => ("Gear fixed".into(), Some(DIM)),
             Field::Gear => (
                 (if s.gear_pos > 0.97 { "Gear down" } else if s.gear_pos < 0.03 { "Gear up" } else { "Gear moving" }).into(),
                 Some(on_off(s.gear_pos > 0.03)),
             ),
+            Field::Hook if !ac.hook => (String::new(), None),
             Field::Hook => (
                 (if s.hook_pos > 0.9 { "Hook down" } else if s.hook_pos < 0.1 { "Hook up" } else { "Hook moving" }).into(),
                 Some(on_off(s.hook_pos > 0.1)),
             ),
-            Field::Flap => (format!("Flaps {}", FLAP_NAMES[s.flap_sel]), Some(on_off(s.flap_sel > 0))),
+            Field::Flap => {
+                let names = ac.flaps.settings;
+                (format!("Flaps {}", names[s.flap_sel.min(names.len() - 1)].name), Some(on_off(s.tef > 0.5)))
+            }
             Field::Sens => (format!("Stick {:.0}%", game.settings.sens * 100.0), None),
             Field::Brk => ((if braking { "Brakes on" } else { "Brakes off" }).into(), Some(on_off(braking))),
             Field::Fps => (
                 match &rs {
-                    Some(rs) => format!("{fps:.0} fps · {:.0}% res · fuel {:.1}k", rs.scale * 100.0, sim.fuel),
+                    Some(rs) => format!("{fps:.0} fps · {:.0}% res · {} · fuel {}", rs.scale * 100.0, ac.short, aircraft::fuel_text(s.fuel)),
                     None => format!("{fps:.0} fps"),
                 },
                 None,
             ),
+            Field::Key(i) => (help.get(i).cloned().unwrap_or_default(), None),
         };
         if t.0 != v {
             t.0 = v;

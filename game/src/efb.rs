@@ -394,7 +394,7 @@ fn texts(
             Txt::Route => (plan.map(|p| p.route(set)).unwrap_or_else(|| "—".into()), None),
             Txt::Sum => (
                 match plan.and_then(|p| p.active_wp()) {
-                    Some(w) => format!("Next {} at {:.0} ft · {:.1} NM to go · ETA {} · Fuel {:.1}k lb", w.id, w.alt_ft, total / NM, ete(total, v), sim.fuel),
+                    Some(w) => format!("Next {} at {:.0} ft · {:.1} NM to go · ETA {} · Fuel {}", w.id, w.alt_ft, total / NM, ete(total, v), crate::aircraft::fuel_text(sim.fs.fuel)),
                     None => "Arrived.".into(),
                 },
                 None,

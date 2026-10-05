@@ -3,12 +3,14 @@
 //! gravity always points at the Earth's centre and the frame never drifts.
 //!
 //! Touching the ground is a landing if the gear is down, the wheels meet a runway, and the sink rate, bank and
-//! pitch are sane; anything else is a crash. On the ground the JS ground-roll model takes over until lift-off.
+//! pitch are inside the aircraft's limits; anything else is a crash. On the ground the ground-roll model takes over
+//! until lift-off. A light aircraft pulled past its ultimate load (1.5 x the limit) breaks up.
 //! What happens is reported as `SimEvent`s for the game layer (radio, scores, the tower) to act on.
 
 use bevy::math::{DQuat, DVec3};
 use bevy::prelude::*;
 
+use crate::aircraft::{Aircraft, Class};
 use crate::airports::{AirportSet, Airports, Pave, PAVE_H};
 use crate::flight::{self, State, G};
 use crate::game::{Game, Screen};
@@ -17,8 +19,6 @@ use crate::input::Controls;
 use crate::origin::{Focus, Frame, RenderOrigin};
 use crate::tiles::TileCache;
 
-/// Wheels below the jet's origin, metres.
-pub const GEAR_H: f64 = 1.6;
 /// "Took off" once this high above the ground (300 ft), as in the JS version.
 pub const TAKEOFF_AGL: f64 = 91.0;
 
@@ -73,8 +73,6 @@ pub struct Sim {
     /// Rolling out after a touchdown, until slowed to taxi speed.
     pub rollout: bool,
     pub took_off: bool,
-    /// Thousands of pounds.
-    pub fuel: f64,
     /// Seconds since the flight started.
     pub time: f64,
     pub events: Vec<SimEvent>,
@@ -97,7 +95,6 @@ impl Sim {
             surf: Surface { h: 0.0, under: Under::Terrain, airport: None, runway: None },
             rollout: false,
             took_off: false,
-            fuel: 10.8,
             time: 0.0,
             events: vec![],
         }
@@ -106,8 +103,8 @@ impl Sim {
     /// Airborne at a geodetic position, flying `hdg` (degrees true) at `speed` m/s with the nose at `pitch`
     /// and the flight path at `climb` (radians).
     #[allow(clippy::too_many_arguments)]
-    pub fn airborne(lat: f64, lon: f64, alt: f64, hdg: f64, speed: f64, pitch: f64, climb: f64, throttle: f64) -> Self {
-        let mut fs = State::default();
+    pub fn airborne(ac: &'static Aircraft, lat: f64, lon: f64, alt: f64, hdg: f64, speed: f64, pitch: f64, climb: f64, throttle: f64) -> Self {
+        let mut fs = State::new(ac);
         fs.alt = alt;
         fs.throttle = throttle;
         fs.speed = speed;
@@ -122,17 +119,15 @@ impl Sim {
     }
 
     /// Stopped on the ground at `ground` metres (MSL), facing `hdg`, gear down, take-off flaps.
-    pub fn parked(lat: f64, lon: f64, ground: f64, hdg: f64, surf: Surface) -> Self {
-        let mut fs = State::default();
-        fs.alt = ground + GEAR_H;
+    pub fn parked(ac: &'static Aircraft, lat: f64, lon: f64, ground: f64, hdg: f64, surf: Surface) -> Self {
+        let mut fs = State::new(ac);
+        fs.alt = ground + ac.gear_h;
         flight::set_attitude(&mut fs, -hdg.to_radians(), 0.0, 0.0);
         flight::to_ground(&mut fs);
         fs.gear = true;
         fs.gear_pos = 1.0;
-        fs.flap_sel = 1;
-        fs.tef = 30.0;
-        fs.lef = 12.0;
-        let mut s = Self::with_state(lat, lon, ground + GEAR_H, fs);
+        flight::snap_flaps(&mut fs, ac.flaps.takeoff);
+        let mut s = Self::with_state(lat, lon, ground + ac.gear_h, fs);
         s.surf = surf;
         s
     }
@@ -160,7 +155,7 @@ impl Sim {
     }
 
     pub fn agl(&self) -> f64 {
-        geo::from_ecef(self.pos).h - GEAR_H - self.surf.h
+        geo::from_ecef(self.pos).h - self.fs.ac.gear_h - self.surf.h
     }
 
     fn crash(&mut self, why: &str) {
@@ -186,20 +181,33 @@ pub fn surface(cache: &TileCache, airports: &AirportSet, lat: f64, lon: f64) -> 
     Surface { h, under: if water { Under::Water } else { Under::Terrain }, airport: None, runway: None }
 }
 
-/// Why a touchdown is a crash, if it is one.
-fn touchdown_fault(fs: &State, under: Under) -> Option<&'static str> {
-    let gear_ok = fs.gear_pos >= 0.97;
-    match under {
-        Under::Water => Some("You went into the water."),
-        Under::Terrain if !gear_ok || fs.vs < -10.0 => Some("You flew into the terrain."),
-        _ if !gear_ok => Some(if fs.gear { "The gear was still coming down. Lower it earlier with G." } else { "Belly landing. Lower the gear with G before touchdown." }),
-        Under::Terrain => Some("You touched down off the runway."),
-        Under::Pavement(p) if p != Pave::Runway => Some("You touched down off the runway."),
-        _ if fs.vs < -4.6 => Some(if fs.vs < -9.0 { "You hit the runway far too hard." } else { "Too hard: more than 900 ft/min at touchdown. Aim for under 600." }),
-        _ if fs.roll.abs() > 12f64.to_radians() => Some("A wing tip struck the runway. Level the wings before touchdown."),
-        _ if fs.pitch < -4f64.to_radians() => Some("You landed nose-first. Raise the nose slightly just before touchdown."),
-        _ => None,
-    }
+/// Why a touchdown is a crash, if it is one, by the aircraft's limits.
+fn touchdown_fault(fs: &State, under: Under) -> Option<String> {
+    let td = &fs.ac.touchdown;
+    let gear_ok = !fs.ac.retractable() || fs.gear_pos >= 0.97;
+    let fpm = -fs.vs * 196.85;
+    let why = match under {
+        Under::Water => "You went into the water.",
+        Under::Terrain if !gear_ok || fs.vs < -10.0 => "You flew into the terrain.",
+        _ if !gear_ok => {
+            if fs.gear {
+                "The gear was still coming down. Lower it earlier with G."
+            } else {
+                "Belly landing. Lower the gear with G before touchdown."
+            }
+        }
+        Under::Terrain => "You touched down off the runway.",
+        Under::Pavement(p) if p != Pave::Runway => "You touched down off the runway.",
+        _ if fpm > td.fpm * 2.0 => "You hit the runway far too hard.",
+        _ if fpm > td.fpm => {
+            let aim = (td.fpm * 2.0 / 3.0 / 100.0).round() * 100.0;
+            return Some(format!("Too hard: more than {:.0} ft/min at touchdown. Aim for under {aim:.0}.", td.fpm));
+        }
+        _ if fs.roll.abs() > td.bank_deg.to_radians() => "A wing tip struck the runway. Level the wings before touchdown.",
+        _ if fs.pitch < -td.nose_deg.to_radians() => "You landed nose-first. Raise the nose slightly just before touchdown.",
+        _ => return None,
+    };
+    Some(why.into())
 }
 
 pub struct SimPlugin;
@@ -234,8 +242,7 @@ fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, ai
         return;
     }
     s.time += dt;
-    let thr = s.fs.throttle;
-    s.fuel = (s.fuel - dt * (thr * 0.004 + if thr > 0.9 { 0.02 } else { 0.0 } + 0.0003)).max(0.4);
+    let gear_h = s.fs.ac.gear_h;
     let g = geo::from_ecef(s.pos);
     let m = geo::ecef_to_local(g.lat, g.lon);
     let r = DQuat::from_mat3(&m);
@@ -252,7 +259,7 @@ fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, ai
         s.pos += s.v * dt;
         let g = geo::from_ecef(s.pos);
         let here = surface(&cache, airports, g.lat, g.lon);
-        s.pos = geo::to_ecef(g.lat, g.lon, here.h + GEAR_H);
+        s.pos = geo::to_ecef(g.lat, g.lon, here.h + gear_h);
         s.surf = here;
         if lift > G * 1.02 && s.fs.elev > 0.0 {
             if !here.on_runway() {
@@ -282,6 +289,11 @@ fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, ai
     }
 
     flight::step_air(&mut s.fs, dt);
+    let lim = &s.fs.ac.limits;
+    if s.fs.ac.class == Class::Prop && (s.fs.gload > lim.g_max * 1.5 || s.fs.gload < lim.g_min * 1.5) {
+        s.crash("You overstressed the airframe. Ease off the stick before the g limit.");
+        return;
+    }
     s.v = m.transpose() * s.fs.v;
     s.q = (r.inverse() * s.fs.q).normalize();
     s.pos += s.v * dt;
@@ -290,26 +302,26 @@ fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, ai
     let here = surface(&cache, airports, g.lat, g.lon);
     s.surf = here;
     if let Some(top) = airports.building_top(g.lat, g.lon)
-        && g.h - GEAR_H < top
+        && g.h - gear_h < top
     {
         s.crash("You flew into a building.");
         return;
     }
-    if !s.took_off && g.h - GEAR_H - here.h > TAKEOFF_AGL {
+    if !s.took_off && g.h - gear_h - here.h > TAKEOFF_AGL {
         s.took_off = true;
         s.events.push(SimEvent::TookOff);
     }
-    if g.h - GEAR_H >= here.h {
+    if g.h - gear_h >= here.h {
         return;
     }
     if let Some(why) = touchdown_fault(&s.fs, here.under) {
         info!("impact at {:.0} m, {:.0} fpm", g.h, s.fs.vs * 196.85);
-        s.crash(why);
+        s.crash(&why);
         return;
     }
     let fpm = -s.fs.vs * 196.85;
     flight::to_ground(&mut s.fs);
-    s.pos = geo::to_ecef(g.lat, g.lon, here.h + GEAR_H);
+    s.pos = geo::to_ecef(g.lat, g.lon, here.h + gear_h);
     let m = geo::ecef_to_local(g.lat, g.lon);
     let r = DQuat::from_mat3(&m);
     s.q = (r.inverse() * s.fs.q).normalize();
@@ -333,6 +345,7 @@ pub fn follow(sim: Res<Sim>, time: Res<Time<Fixed>>, mut pose: ResMut<JetPose>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aircraft::{C172, F18};
 
     fn fs(vs: f64, roll: f64, pitch: f64, gear: f64) -> State {
         let mut s = State::default();
@@ -354,10 +367,26 @@ mod tests {
     }
 
     #[test]
+    fn touchdown_limits_follow_the_aircraft() {
+        let rw = Under::Pavement(Pave::Runway);
+        // 800 ft/min: fine in the Hornet (900), too hard in the Cessna (700)
+        let mut s = State::new(&C172);
+        (s.vs, s.pitch) = (-800.0 / 196.85, 0.08);
+        assert!(touchdown_fault(&s, rw).unwrap().contains("700 ft/min"));
+        let mut h = State::new(&F18);
+        (h.vs, h.pitch, h.gear, h.gear_pos) = (-800.0 / 196.85, 0.08, true, 1.0);
+        assert_eq!(touchdown_fault(&h, rw), None);
+        // fixed gear always counts as down, whatever the gear flag says
+        let mut s = State::new(&C172);
+        (s.vs, s.pitch, s.gear, s.gear_pos) = (-2.0, 0.08, false, 0.0);
+        assert_eq!(touchdown_fault(&s, rw), None);
+    }
+
+    #[test]
     fn airborne_start_flies_the_requested_heading() {
-        let s = Sim::airborne(37.6, -122.3, 500.0, 90.0, 100.0, 0.0, 0.0, 0.5);
+        let s = Sim::airborne(&F18, 37.6, -122.3, 500.0, 90.0, 100.0, 0.0, 0.0, 0.5);
         assert!((s.heading_deg() - 90.0).abs() < 1e-6, "{}", s.heading_deg());
-        let s = Sim::airborne(37.6, -122.3, 500.0, 298.0, 100.0, 0.0, -0.05, 0.5);
+        let s = Sim::airborne(&F18, 37.6, -122.3, 500.0, 298.0, 100.0, 0.0, -0.05, 0.5);
         assert!((s.heading_deg() - 298.0).abs() < 1e-6);
         assert!(s.fs.vs < 0.0);
     }
@@ -365,9 +394,13 @@ mod tests {
     #[test]
     fn parked_start_is_on_the_ground_facing_the_heading() {
         let surf = Surface { h: 4.0, under: Under::Pavement(Pave::Apron), airport: Some(0), runway: None };
-        let s = Sim::parked(37.6, -122.3, 4.0, 200.0, surf);
-        assert!(s.fs.on_ground && s.fs.gear && s.fs.speed == 0.0);
-        assert!((s.heading_deg() - 200.0).abs() < 1e-6);
-        assert!((s.geo().h - (4.0 + GEAR_H)).abs() < 1e-6);
+        for ac in crate::aircraft::ALL {
+            let s = Sim::parked(ac, 37.6, -122.3, 4.0, 200.0, surf);
+            assert!(s.fs.on_ground && s.fs.gear && s.fs.speed == 0.0);
+            assert!((s.heading_deg() - 200.0).abs() < 1e-6);
+            assert!((s.geo().h - (4.0 + ac.gear_h)).abs() < 1e-6);
+            assert_eq!(s.fs.flap_sel, ac.flaps.takeoff, "{}", ac.id);
+            assert_eq!(s.fs.fuel, ac.mass.fuel);
+        }
     }
 }
