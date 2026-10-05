@@ -997,6 +997,9 @@ pub fn warning(game: &Game, sim: &Sim, cache: &TileCache) -> (String, &'static s
             Some(("Inverted and low. Roll upright.".into(), "ROLL"))
         } else if s.gload > over_g || s.gload < ac.limits.g_min {
             Some(("Over-G. Ease off the stick.".into(), "OVER-G"))
+        } else if s.speed * flight::sigma(s.alt).sqrt() * KT > ac.limits.vne_kt {
+            // equivalent airspeed, so the limit means the same thing at height
+            Some((format!("Overspeed: above {:.0} kt. Throttle back and raise the nose.", ac.limits.vne_kt), "OVERSPEED"))
         } else if ac.retractable() && sim.took_off && !s.gear && agl < 55.0 && s.vs < 0.0 {
             Some(("Gear up. Press G to lower it.".into(), "GEAR"))
         } else if agl < 18.0 && s.vs < -7.0 {
