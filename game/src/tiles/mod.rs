@@ -409,14 +409,14 @@ fn select_tiles(
         if let Some(r) = cache.ready(*k)
             && let Ok(mut v) = vis.get_mut(r.entity)
         {
-            *v = Visibility::Hidden;
+            v.set_if_neq(Visibility::Hidden);
         }
     }
     for k in &now {
         if let Some(r) = cache.ready(*k)
             && let Ok(mut v) = vis.get_mut(r.entity)
         {
-            *v = Visibility::Visible;
+            v.set_if_neq(Visibility::Visible);
         }
     }
     cache.drawn = now;

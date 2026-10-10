@@ -22,3 +22,10 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# `cargo run --profile profiling`: the release build with function names kept, so `sample` / Instruments can say
+# where the time goes.
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = "line-tables-only"

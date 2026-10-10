@@ -60,6 +60,18 @@ struct Glow {
     burner: Handle<StandardMaterial>,
     flame_outer: Handle<StandardMaterial>,
     flame_core: Handle<StandardMaterial>,
+    /// The thrust and afterburner the materials were last set for.
+    shown: Option<(f32, f32)>,
+}
+
+impl Glow {
+    /// Whether the materials need changing for this thrust and afterburner. Touching a material makes the
+    /// renderer re-upload it, so only do it when the glow actually changes.
+    fn stale(&mut self, th: f32, ab: f32) -> bool {
+        let stale = self.shown != Some((th, ab));
+        self.shown = Some((th, ab));
+        stale
+    }
 }
 
 /// The materials every copy of the model shares.
@@ -240,7 +252,7 @@ pub fn spawn_jet(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut 
             JetRoot,
             pose,
             anim,
-            Glow { burner: burner.clone(), flame_outer: flame_outer.clone(), flame_core: flame_core.clone() },
+            Glow { burner: burner.clone(), flame_outer: flame_outer.clone(), flame_core: flame_core.clone(), shown: None },
             Transform::default(),
             Visibility::default(),
         ))
@@ -432,7 +444,7 @@ fn place(origin: Res<RenderOrigin>, mut q: Query<(&Pose, &mut Transform), With<J
 fn animate(
     time: Res<Time>,
     mut mats: ResMut<Assets<StandardMaterial>>,
-    crafts: Query<(&Anim, &Glow)>,
+    mut crafts: Query<(&Anim, &mut Glow)>,
     mut parts: Query<(&PartOf, &Part, &mut Transform, &mut Visibility, Option<&Hinge>)>,
 ) {
     let t = time.elapsed_secs();
@@ -462,8 +474,11 @@ fn animate(
             Part::Strobe => *vis = if strobe { Visibility::Inherited } else { Visibility::Hidden },
         }
     }
-    for (a, glow) in &crafts {
+    for (a, mut glow) in &mut crafts {
         let (th, ab) = (a.thrust, a.burner);
+        if !glow.stale(th, ab) {
+            continue;
+        }
         if let Some(mut m) = mats.get_mut(&glow.burner) {
             m.emissive = LinearRgba::new(1.0, 0.35, 0.1, 1.0) * (th * 1.5 + ab * 2.0) * 4.0;
         }
@@ -487,7 +502,7 @@ mod tests {
         let mut world = World::new();
         world.insert_resource(Time::<()>::default());
         world.insert_resource(Assets::<StandardMaterial>::default());
-        let glow = || Glow { burner: Handle::default(), flame_outer: Handle::default(), flame_core: Handle::default() };
+        let glow = || Glow { burner: Handle::default(), flame_outer: Handle::default(), flame_core: Handle::default(), shown: None };
         let down = world.spawn((Anim { gear: 1.0, ail: 0.5, ..default() }, glow())).id();
         let up = world.spawn((Anim { gear: 0.0, ..default() }, glow())).id();
         let part = |world: &mut World, part: Part, of: Entity| world.spawn((part, PartOf(of), Transform::default(), Visibility::default())).id();
@@ -500,5 +515,15 @@ mod tests {
         assert_eq!(world.get::<Visibility>(gear_up), Some(&Visibility::Hidden));
         assert!(world.get::<Transform>(ail_down).unwrap().rotation.angle_between(Quat::IDENTITY) > 0.1);
         assert_eq!(world.get::<Transform>(ail_up).unwrap().rotation, Quat::IDENTITY);
+    }
+
+    #[test]
+    fn glow_only_changes_when_the_throttle_does() {
+        let mut g = Glow { burner: Handle::default(), flame_outer: Handle::default(), flame_core: Handle::default(), shown: None };
+        assert!(g.stale(0.5, 0.0), "first frame sets the materials");
+        assert!(!g.stale(0.5, 0.0));
+        assert!(g.stale(0.6, 0.0));
+        assert!(g.stale(0.6, 0.2));
+        assert!(!g.stale(0.6, 0.2));
     }
 }

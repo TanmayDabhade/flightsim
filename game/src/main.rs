@@ -16,6 +16,7 @@ mod input;
 mod jet;
 mod menu;
 mod origin;
+mod pacing;
 mod plan;
 mod sim;
 mod sky;
@@ -56,6 +57,7 @@ fn main() {
             menu::MenuPlugin,
             efb::EfbPlugin,
             sound::SoundPlugin,
+            pacing::PacingPlugin,
         ))
         .run();
 }
