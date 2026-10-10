@@ -19,6 +19,7 @@ mod origin;
 mod plan;
 mod sim;
 mod sky;
+mod sound;
 mod taxi;
 mod terrain;
 mod tiles;
@@ -40,7 +41,7 @@ fn main() {
             ui::UiKitPlugin,
             origin::OriginPlugin,
             game::GamePlugin,
-            sim::SimPlugin, // inserts the render origin and jet pose the others start from
+            sim::SimPlugin, // inserts the render origin and focus the others start from
             input::InputPlugin,
             camera::CameraPlugin,
             sky::SkyPlugin,
@@ -54,6 +55,7 @@ fn main() {
             hud::HudPlugin,
             menu::MenuPlugin,
             efb::EfbPlugin,
+            sound::SoundPlugin,
         ))
         .run();
 }

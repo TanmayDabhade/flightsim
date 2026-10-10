@@ -6,7 +6,7 @@ rust-version = "1.95"
 publish = false
 
 [dependencies]
-bevy = { version = "=0.19.1", features = ["jpeg"] }
+bevy = { version = "=0.19.1", features = ["jpeg", "wav"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
