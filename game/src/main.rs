@@ -5,6 +5,7 @@ mod aircraft;
 mod airports;
 mod camera;
 mod canvas;
+mod craft;
 mod efb;
 mod flight;
 mod game;

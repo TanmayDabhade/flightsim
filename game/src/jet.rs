@@ -1,5 +1,6 @@
 //! The single-seat twin-tail carrier fighter, ported from src/jet.js: nose toward -Z, wheels touching y = -1.6.
-//! Control surfaces sit on hinge pivots and follow the flight model; gear, hook, flames and lights animate.
+//! Control surfaces sit on hinge pivots; gear, hook, flames and lights animate. Any number can be spawned with
+//! `spawn_jet`: each follows its own `Pose` and `Anim` (craft.rs), and they share meshes and materials.
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -7,9 +8,9 @@ use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 
 use crate::geom::{airfoil_surface, cone_z, hemisphere, loft, prism, section, station_at, tube, MeshBuf, Station};
-use crate::aircraft::Class;
+use crate::craft::{Anim, Player, Pose};
 use crate::origin::{Frame, RenderOrigin};
-use crate::sim::{JetPose, Sim};
+use crate::sim::Sim;
 
 /// Fuselage stations: z, half-width, top, bottom, centre y, superellipse exponent.
 const FUS: [[f32; 6]; 15] = [
@@ -33,6 +34,10 @@ const FUS: [[f32; 6]; 15] = [
 #[derive(Component)]
 struct JetRoot;
 
+/// The aircraft (its `JetRoot`) a moving part belongs to.
+#[derive(Component, Clone, Copy)]
+struct PartOf(Entity);
+
 #[derive(Component, Clone, Copy)]
 enum Part {
     Stab(f32),
@@ -49,19 +54,110 @@ enum Part {
 #[derive(Component)]
 struct Hinge(Quat);
 
-#[derive(Resource)]
-struct JetMats {
+/// Each aircraft's own exhaust materials: their glow follows its throttle.
+#[derive(Component)]
+struct Glow {
     burner: Handle<StandardMaterial>,
     flame_outer: Handle<StandardMaterial>,
     flame_core: Handle<StandardMaterial>,
+}
+
+/// The materials every copy of the model shares.
+#[derive(Clone)]
+struct Mats {
+    skin: Handle<StandardMaterial>,
+    skin_flat: Handle<StandardMaterial>,
+    dark: Handle<StandardMaterial>,
+    intake: Handle<StandardMaterial>,
+    metal: Handle<StandardMaterial>,
+    tyre: Handle<StandardMaterial>,
+    hub: Handle<StandardMaterial>,
+    strut_m: Handle<StandardMaterial>,
+    white: Handle<StandardMaterial>,
+    frame: Handle<StandardMaterial>,
+    pit: Handle<StandardMaterial>,
+    helmet: Handle<StandardMaterial>,
+    visor: Handle<StandardMaterial>,
+    suit: Handle<StandardMaterial>,
+    radome: Handle<StandardMaterial>,
+    yellow: Handle<StandardMaterial>,
+    glass: Handle<StandardMaterial>,
+    nav_red: Handle<StandardMaterial>,
+    nav_green: Handle<StandardMaterial>,
+    nav_white: Handle<StandardMaterial>,
+}
+
+/// Shared materials, and the meshes in the order the builder makes them: the first `spawn_jet` fills `meshes`
+/// and later ones reuse them by position.
+#[derive(Resource)]
+pub struct JetKit {
+    mats: Mats,
+    meshes: Vec<Handle<Mesh>>,
+}
+
+impl JetKit {
+    pub fn new(mats: &mut Assets<StandardMaterial>) -> Self {
+        let mut mat = |c: u32, rough: f32, metal: f32| {
+            mats.add(StandardMaterial {
+                base_color: hex(c),
+                perceptual_roughness: rough,
+                metallic: metal,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            })
+        };
+        let skin_flat = mat(0x98a1a9, 0.55, 0.2);
+        let dark = mat(0x1c1e21, 0.7, 0.2);
+        let intake = mat(0x2a2d31, 0.8, 0.0);
+        let metal = mat(0x5e5852, 0.38, 0.85);
+        let tyre = mat(0x1b1b1b, 0.9, 0.0);
+        let hub = mat(0xd8d8d4, 0.4, 0.6);
+        let strut_m = mat(0xe6e6e2, 0.35, 0.7);
+        let white = mat(0xf2f2ee, 0.4, 0.1);
+        let frame = mat(0x7c858c, 0.5, 0.3);
+        let pit = mat(0x25292d, 0.85, 0.0);
+        let helmet = mat(0xe9e7de, 0.35, 0.0);
+        let visor = mat(0x1a1508, 0.05, 0.9);
+        let suit = mat(0x5a6048, 0.9, 0.0);
+        let radome = mat(0x8d949a, 0.45, 0.1);
+        let yellow = mat(0xe8c33a, 0.6, 0.0);
+        let skin = mats.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 0.55, metallic: 0.2, double_sided: true, cull_mode: None, ..default() });
+        let glass = mats.add(StandardMaterial {
+            base_color: hex(0x2a3a44).with_alpha(0.32),
+            perceptual_roughness: 0.04,
+            metallic: 0.6,
+            alpha_mode: AlphaMode::Blend,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        let mut bulb = |c: LinearRgba| mats.add(StandardMaterial { base_color: c.into(), unlit: true, ..default() });
+        let nav_red = bulb(LinearRgba::rgb(30.0, 1.0, 0.5));
+        let nav_green = bulb(LinearRgba::rgb(0.5, 30.0, 3.0));
+        let nav_white = bulb(LinearRgba::rgb(40.0, 40.0, 40.0));
+        let mats = Mats {
+            skin, skin_flat, dark, intake, metal, tyre, hub, strut_m, white, frame, pit, helmet, visor, suit, radome, yellow, glass,
+            nav_red, nav_green, nav_white,
+        };
+        Self { mats, meshes: vec![] }
+    }
 }
 
 pub struct JetPlugin;
 
 impl Plugin for JetPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, build_jet).add_systems(Update, (place, animate).in_set(Frame::Place));
+        app.add_systems(Startup, spawn_player).add_systems(Update, (place, animate).in_set(Frame::Place));
     }
+}
+
+fn spawn_player(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>, sim: Res<Sim>) {
+    let mut kit = JetKit::new(&mut mats);
+    let (pos, q) = sim.pose(1.0);
+    let e = spawn_jet(&mut commands, &mut meshes, &mut mats, &mut kit, Pose { pos, q }, Anim::from_sim(&sim));
+    commands.entity(e).insert(Player);
+    commands.insert_resource(kit);
 }
 
 fn hex(c: u32) -> Color {
@@ -75,14 +171,27 @@ fn lin(c: u32) -> LinearRgba {
 struct Builder<'a, 'w, 's> {
     commands: &'a mut Commands<'w, 's>,
     meshes: &'a mut Assets<Mesh>,
+    shared: &'a mut Vec<Handle<Mesh>>,
+    next: usize,
+    root: Entity,
 }
 
 impl Builder<'_, '_, '_> {
     fn group(&mut self, parent: Entity, t: Transform) -> Entity {
         self.commands.spawn((t, Visibility::default(), ChildOf(parent))).id()
     }
+    /// A mesh under `parent`. Copies after the first reuse the first copy's mesh made at this point in the build
+    /// (they still compute the geometry, which is cheap next to keeping one set per aircraft on the GPU).
     fn put(&mut self, parent: Entity, mesh: Mesh, mat: &Handle<StandardMaterial>, t: Transform) -> Entity {
-        let m = self.meshes.add(mesh);
+        let m = match self.shared.get(self.next).cloned() {
+            Some(h) => h,
+            None => {
+                let h = self.meshes.add(mesh);
+                self.shared.push(h.clone());
+                h
+            }
+        };
+        self.next += 1;
         self.commands.spawn((Mesh3d(m), MeshMaterial3d(mat.clone()), t, ChildOf(parent))).id()
     }
     fn buf(&mut self, parent: Entity, b: MeshBuf, mat: &Handle<StandardMaterial>) -> Entity {
@@ -96,7 +205,7 @@ impl Builder<'_, '_, '_> {
         }
         let rot = Quat::from_rotation_arc(Vec3::X, d.normalize());
         let inv = Mat4::from_rotation_translation(rot, h1).inverse();
-        let pivot = self.commands.spawn((Transform::from_translation(h1).with_rotation(rot), Visibility::default(), ChildOf(parent), Hinge(rot), part)).id();
+        let pivot = self.commands.spawn((Transform::from_translation(h1).with_rotation(rot), Visibility::default(), ChildOf(parent), Hinge(rot), part, PartOf(self.root))).id();
         self.buf(pivot, b.transformed(inv), mat);
     }
     /// A wheel (tyre and hub) turning about X.
@@ -113,55 +222,30 @@ impl Builder<'_, '_, '_> {
     }
 }
 
-fn build_jet(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>) {
-    let mut mat = |c: u32, rough: f32, metal: f32| {
-        mats.add(StandardMaterial {
-            base_color: hex(c),
-            perceptual_roughness: rough,
-            metallic: metal,
-            double_sided: true,
-            cull_mode: None,
-            ..default()
-        })
-    };
-    let skin_flat = mat(0x98a1a9, 0.55, 0.2);
-    let dark = mat(0x1c1e21, 0.7, 0.2);
-    let intake = mat(0x2a2d31, 0.8, 0.0);
-    let metal = mat(0x5e5852, 0.38, 0.85);
-    let tyre = mat(0x1b1b1b, 0.9, 0.0);
-    let hub = mat(0xd8d8d4, 0.4, 0.6);
-    let strut_m = mat(0xe6e6e2, 0.35, 0.7);
-    let white = mat(0xf2f2ee, 0.4, 0.1);
-    let frame = mat(0x7c858c, 0.5, 0.3);
-    let pit = mat(0x25292d, 0.85, 0.0);
-    let helmet = mat(0xe9e7de, 0.35, 0.0);
-    let visor = mat(0x1a1508, 0.05, 0.9);
-    let suit = mat(0x5a6048, 0.9, 0.0);
-    let radome = mat(0x8d949a, 0.45, 0.1);
-    let yellow = mat(0xe8c33a, 0.6, 0.0);
-    let skin = mats.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 0.55, metallic: 0.2, double_sided: true, cull_mode: None, ..default() });
-    let glass = mats.add(StandardMaterial {
-        base_color: hex(0x2a3a44).with_alpha(0.32),
-        perceptual_roughness: 0.04,
-        metallic: 0.6,
-        alpha_mode: AlphaMode::Blend,
-        double_sided: true,
-        cull_mode: None,
-        ..default()
-    });
+/// Spawns one copy of the model at `pose` and returns its root.
+pub fn spawn_jet(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut Assets<StandardMaterial>, kit: &mut JetKit, pose: Pose, anim: Anim) -> Entity {
+    let Mats {
+        skin, skin_flat, dark, intake, metal, tyre, hub, strut_m, white, frame, pit, helmet, visor, suit, radome, yellow, glass,
+        nav_red, nav_green, nav_white,
+    } = kit.mats.clone();
     let burner = mats.add(StandardMaterial { base_color: hex(0x2a2522), perceptual_roughness: 0.5, metallic: 0.7, ..default() });
     let glow = |mats: &mut Assets<StandardMaterial>, c: LinearRgba| {
         mats.add(StandardMaterial { base_color: c.into(), unlit: true, alpha_mode: AlphaMode::Add, double_sided: true, cull_mode: None, ..default() })
     };
     let flame_outer = glow(&mut *mats, LinearRgba::new(4.0, 1.2, 0.3, 0.5));
     let flame_core = glow(&mut *mats, LinearRgba::new(1.6, 2.4, 4.0, 0.7));
-    let bulb = |mats: &mut Assets<StandardMaterial>, c: LinearRgba| mats.add(StandardMaterial { base_color: c.into(), unlit: true, ..default() });
-    let nav_red = bulb(&mut *mats, LinearRgba::rgb(30.0, 1.0, 0.5));
-    let nav_green = bulb(&mut *mats, LinearRgba::rgb(0.5, 30.0, 3.0));
-    let nav_white = bulb(&mut *mats, LinearRgba::rgb(40.0, 40.0, 40.0));
 
-    let root = commands.spawn((JetRoot, Transform::default(), Visibility::default())).id();
-    let mut b = Builder { commands: &mut commands, meshes: &mut meshes };
+    let root = commands
+        .spawn((
+            JetRoot,
+            pose,
+            anim,
+            Glow { burner: burner.clone(), flame_outer: flame_outer.clone(), flame_core: flame_core.clone() },
+            Transform::default(),
+            Visibility::default(),
+        ))
+        .id();
+    let mut b = Builder { commands, meshes, shared: &mut kit.meshes, next: 0, root };
 
     /* fuselage, two-tone: darker grey on top */
     let mut fus = loft(&FUS.map(|[z, w, t, bb, yc, n]| section(z, w, t, bb, yc, n, 40)), true, true);
@@ -273,7 +357,7 @@ fn build_jet(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats:
 
     /* stabilators on pivots */
     for side in [-1.0f32, 1.0] {
-        let pivot = b.commands.spawn((Transform::from_xyz(side * 1.1, -0.05, 6.6), Visibility::default(), ChildOf(root), Hinge(Quat::IDENTITY), Part::Stab(side))).id();
+        let pivot = b.commands.spawn((Transform::from_xyz(side * 1.1, -0.05, 6.6), Visibility::default(), ChildOf(root), Hinge(Quat::IDENTITY), Part::Stab(side), PartOf(root))).id();
         let st = [Station { s: 0.0, le: -1.3, chord: 2.8 }, Station { s: 2.45, le: 0.95, chord: 1.1 }];
         b.buf(pivot, airfoil_surface(&st, 0.04, |s, z, t| Vec3::new(side * s, t - s * 0.02, z)), &skin_flat);
     }
@@ -288,7 +372,7 @@ fn build_jet(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats:
         let fg = b.group(root, Transform::from_xyz(x, -0.02, 8.9));
         for (r, core, m) in [(0.38, false, &flame_outer), (0.24, true, &flame_core)] {
             let e = b.put(fg, cone_z(r, 1.0, 20).into_mesh(), m, Transform::default());
-            b.commands.entity(e).insert((Part::Flame { core }, NotShadowCaster));
+            b.commands.entity(e).insert((Part::Flame { core }, PartOf(root), NotShadowCaster));
         }
     }
 
@@ -307,7 +391,7 @@ fn build_jet(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats:
 
     /* landing gear */
     let gear = b.group(root, Transform::default());
-    b.commands.entity(gear).insert(Part::Gear);
+    b.commands.entity(gear).insert((Part::Gear, PartOf(root)));
     b.strut(gear, Vec3::new(0.0, -0.4, -5.0), Vec3::new(0.0, -1.34, -5.12), 0.07, &strut_m);
     b.wheel(gear, Vec3::new(-0.17, -1.35, -5.12), 0.25, 0.16, &tyre, &hub);
     b.wheel(gear, Vec3::new(0.17, -1.35, -5.12), 0.25, 0.16, &tyre, &hub);
@@ -321,7 +405,7 @@ fn build_jet(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats:
     }
 
     /* arresting hook: stowed flat, swings down ~30° */
-    let hook = b.commands.spawn((Transform::from_xyz(0.0, -0.45, 6.0), Visibility::default(), ChildOf(root), Hinge(Quat::IDENTITY), Part::Hook)).id();
+    let hook = b.commands.spawn((Transform::from_xyz(0.0, -0.45, 6.0), Visibility::default(), ChildOf(root), Hinge(Quat::IDENTITY), Part::Hook, PartOf(root))).id();
     b.strut(hook, Vec3::ZERO, Vec3::new(0.0, -0.85, 2.1), 0.05, &dark);
     b.put(hook, Cuboid::new(0.14, 0.1, 0.26).into(), &dark, Transform::from_xyz(0.0, -0.88, 2.16));
     b.put(hook, Cuboid::new(0.15, 0.05, 0.08).into(), &yellow, Transform::from_xyz(0.0, -0.84, 1.9));
@@ -331,46 +415,41 @@ fn build_jet(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats:
         let e = b.put(root, Sphere::new(0.05).mesh().uv(8, 6), &m, Transform::from_translation(p));
         b.commands.entity(e).insert(NotShadowCaster);
         if strobe {
-            b.commands.entity(e).insert(Part::Strobe);
+            b.commands.entity(e).insert((Part::Strobe, PartOf(root)));
         }
     }
 
-    commands.insert_resource(JetMats { burner, flame_outer, flame_core });
+    root
 }
 
-fn place(origin: Res<RenderOrigin>, pose: Res<JetPose>, mut q: Query<&mut Transform, With<JetRoot>>) {
-    for mut t in &mut q {
+fn place(origin: Res<RenderOrigin>, mut q: Query<(&Pose, &mut Transform), With<JetRoot>>) {
+    for (pose, mut t) in &mut q {
         t.translation = origin.local(pose.pos);
         t.rotation = origin.local_rot(pose.q);
     }
 }
 
 fn animate(
-    sim: Res<Sim>,
     time: Res<Time>,
-    jm: Res<JetMats>,
     mut mats: ResMut<Assets<StandardMaterial>>,
-    mut parts: Query<(&Part, &mut Transform, &mut Visibility, Option<&Hinge>)>,
+    crafts: Query<(&Anim, &Glow)>,
+    mut parts: Query<(&PartOf, &Part, &mut Transform, &mut Visibility, Option<&Hinge>)>,
 ) {
-    let s = &sim.fs;
-    let (elev, ail, rud) = (s.elev as f32, s.ail as f32, s.rud as f32);
-    // until each type has its own model (glTF, piece 3), the props fly this one without a jet exhaust
-    let jet = s.ac.class == Class::Jet;
-    let th = if sim.crashed || !jet { 0.0 } else { s.throttle as f32 };
-    let ab = if s.ac.afterburner() { ((th - 0.9) / 0.1).max(0.0) } else { 0.0 };
     let t = time.elapsed_secs();
     let flick = 0.92 + 0.16 * (t * 37.0).sin().abs();
     let strobe = t % 1.2 < 0.06;
-    for (part, mut tf, mut vis, hinge) in &mut parts {
+    for (of, part, mut tf, mut vis, hinge) in &mut parts {
+        let Ok((a, _)) = crafts.get(of.0) else { continue };
+        let (elev, ail, rud, th, ab) = (a.elev, a.ail, a.rud, a.thrust, a.burner);
         let base = hinge.map(|h| h.0).unwrap_or(Quat::IDENTITY);
         match *part {
             Part::Stab(side) => tf.rotation = base * Quat::from_rotation_x(-elev * 0.3 + side * -ail * 0.15),
             Part::Aileron(side) => tf.rotation = base * Quat::from_rotation_x(-side * ail * 0.38),
-            Part::Flap => tf.rotation = base * Quat::from_rotation_x((s.tef as f32).to_radians()),
+            Part::Flap => tf.rotation = base * Quat::from_rotation_x(a.flap_deg.to_radians()),
             Part::Rudder => tf.rotation = base * Quat::from_rotation_x(rud * 0.45),
-            Part::Hook => tf.rotation = base * Quat::from_rotation_x(-0.38 + s.hook_pos as f32 * 0.52),
+            Part::Hook => tf.rotation = base * Quat::from_rotation_x(-0.38 + a.hook * 0.52),
             Part::Gear => {
-                let g = s.gear_pos as f32;
+                let g = a.gear;
                 *vis = if g > 0.03 { Visibility::Inherited } else { Visibility::Hidden };
                 tf.scale.y = 0.04 + 0.96 * g;
             }
@@ -383,13 +462,43 @@ fn animate(
             Part::Strobe => *vis = if strobe { Visibility::Inherited } else { Visibility::Hidden },
         }
     }
-    if let Some(mut m) = mats.get_mut(&jm.burner) {
-        m.emissive = LinearRgba::new(1.0, 0.35, 0.1, 1.0) * (th * 1.5 + ab * 2.0) * 4.0;
+    for (a, glow) in &crafts {
+        let (th, ab) = (a.thrust, a.burner);
+        if let Some(mut m) = mats.get_mut(&glow.burner) {
+            m.emissive = LinearRgba::new(1.0, 0.35, 0.1, 1.0) * (th * 1.5 + ab * 2.0) * 4.0;
+        }
+        if let Some(mut m) = mats.get_mut(&glow.flame_outer) {
+            m.base_color = LinearRgba::new(4.0, if ab > 0.0 { 1.5 } else { 1.1 }, 0.3, 0.18 + th * 0.35 + ab * 0.3).into();
+        }
+        if let Some(mut m) = mats.get_mut(&glow.flame_core) {
+            m.base_color = LinearRgba::new(1.6, 2.4, 4.0, 0.35 + th * 0.4).into();
+        }
     }
-    if let Some(mut m) = mats.get_mut(&jm.flame_outer) {
-        m.base_color = LinearRgba::new(4.0, if ab > 0.0 { 1.5 } else { 1.1 }, 0.3, 0.18 + th * 0.35 + ab * 0.3).into();
-    }
-    if let Some(mut m) = mats.get_mut(&jm.flame_core) {
-        m.base_color = LinearRgba::new(1.6, 2.4, 4.0, 0.35 + th * 0.4).into();
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy::ecs::system::RunSystemOnce;
+
+    use super::*;
+
+    #[test]
+    fn each_aircraft_moves_only_its_own_parts() {
+        let mut world = World::new();
+        world.insert_resource(Time::<()>::default());
+        world.insert_resource(Assets::<StandardMaterial>::default());
+        let glow = || Glow { burner: Handle::default(), flame_outer: Handle::default(), flame_core: Handle::default() };
+        let down = world.spawn((Anim { gear: 1.0, ail: 0.5, ..default() }, glow())).id();
+        let up = world.spawn((Anim { gear: 0.0, ..default() }, glow())).id();
+        let part = |world: &mut World, part: Part, of: Entity| world.spawn((part, PartOf(of), Transform::default(), Visibility::default())).id();
+        let (gear_down, gear_up) = (part(&mut world, Part::Gear, down), part(&mut world, Part::Gear, up));
+        let (ail_down, ail_up) = (part(&mut world, Part::Aileron(1.0), down), part(&mut world, Part::Aileron(1.0), up));
+        world.run_system_once(animate).unwrap();
+
+        assert_eq!(world.get::<Visibility>(gear_down), Some(&Visibility::Inherited));
+        assert_eq!(world.get::<Transform>(gear_down).unwrap().scale.y, 1.0);
+        assert_eq!(world.get::<Visibility>(gear_up), Some(&Visibility::Hidden));
+        assert!(world.get::<Transform>(ail_down).unwrap().rotation.angle_between(Quat::IDENTITY) > 0.1);
+        assert_eq!(world.get::<Transform>(ail_up).unwrap().rotation, Quat::IDENTITY);
     }
 }

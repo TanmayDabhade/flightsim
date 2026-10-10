@@ -12,6 +12,7 @@ use bevy::prelude::*;
 
 use crate::aircraft::{Aircraft, Class};
 use crate::airports::{AirportSet, Airports, Pave, PAVE_H};
+use crate::craft::{Anim, Player, Pose};
 use crate::flight::{self, State, G};
 use crate::game::{Game, Screen};
 use crate::geo;
@@ -218,18 +219,10 @@ impl Plugin for SimPlugin {
         app.insert_resource(Time::<Fixed>::from_hz(60.0))
             .insert_resource(RenderOrigin::at(sim.pos))
             .insert_resource(Focus(sim.pos))
-            .insert_resource(JetPose { pos: sim.pos, q: sim.q })
             .insert_resource(sim)
             .add_systems(FixedUpdate, step.run_if(|g: Res<Game>| g.screen == Screen::Flying))
             .add_systems(Update, follow.in_set(Frame::Follow));
     }
-}
-
-/// The jet's interpolated render pose for this frame.
-#[derive(Resource, Clone, Copy)]
-pub struct JetPose {
-    pub pos: DVec3,
-    pub q: DQuat,
 }
 
 fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, airports: Res<Airports>, time: Res<Time>) {
@@ -336,10 +329,15 @@ fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, ai
     }
 }
 
-pub fn follow(sim: Res<Sim>, time: Res<Time<Fixed>>, mut pose: ResMut<JetPose>, mut focus: ResMut<Focus>) {
+/// Feed the player's aircraft its interpolated pose and moving parts for this frame.
+pub fn follow(sim: Res<Sim>, time: Res<Time<Fixed>>, player: Option<Single<(&mut Pose, &mut Anim), With<Player>>>, mut focus: ResMut<Focus>) {
     let (pos, q) = sim.pose(time.overstep_fraction() as f64);
-    *pose = JetPose { pos, q };
     focus.0 = pos;
+    if let Some(mut player) = player {
+        let (pose, anim) = &mut *player;
+        **pose = Pose { pos, q };
+        **anim = Anim::from_sim(&sim);
+    }
 }
 
 #[cfg(test)]

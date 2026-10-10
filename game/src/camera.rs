@@ -14,9 +14,10 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureFormat};
 use bevy::window::PrimaryWindow;
 
+use crate::craft::{Player, Pose};
 use crate::geo;
-use crate::origin::{Frame, RenderOrigin};
-use crate::sim::{JetPose, Sim};
+use crate::origin::{Focus, Frame, RenderOrigin};
+use crate::sim::Sim;
 use crate::tiles::TileCache;
 use crate::ui::PointerOverUi;
 
@@ -70,7 +71,7 @@ pub struct CameraPlugin;
 
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
-        let pos = app.world().resource::<JetPose>().pos;
+        let pos = app.world().resource::<Focus>().0;
         app.insert_resource(CameraView { ecef: pos, target: pos, up: DVec3::Z, fov_y: FOV_DEG.to_radians(), height_px: 900.0 })
             .insert_resource(Chase { heading: 0.0, climb: 0.0, init: true, free: false, yaw: 0.0, pitch: 0.2, dist: CHASE_DIST, off: DVec3::ZERO, last: pos, clicked: -1.0 })
             .add_systems(Startup, spawn_camera)
@@ -157,13 +158,14 @@ fn mouse(
 }
 
 fn follow(
-    pose: Res<JetPose>,
+    player: Option<Single<&Pose, With<Player>>>,
     sim: Res<Sim>,
     cache: Res<TileCache>,
     time: Res<Time>,
     mut chase: ResMut<Chase>,
     mut view: ResMut<CameraView>,
 ) {
+    let Some(pose) = player else { return };
     let dt = time.delta_secs_f64();
     if pose.pos.distance(chase.last) > 300.0 {
         chase.init = true;
