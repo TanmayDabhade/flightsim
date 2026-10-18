@@ -1,0 +1,31 @@
+[package]
+name = "circuit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+bevy = { version = "=0.19.1", features = ["jpeg", "wav"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Bevy is slow unoptimised; keep our own code quick to rebuild but the engine fast.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# `cargo run --profile profiling`: the release build with function names kept, so `sample` / Instruments can say
+# where the time goes.
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = "line-tables-only"

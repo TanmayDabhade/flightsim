@@ -3,3 +3,9 @@ dist
 src-tauri/target
 src-tauri/gen/schemas
 .DS_Store
+game/target
+/tiles/
+tools/tilegen/cache/
+__pycache__
+.pytest_cache
+tools/airports/cache/

@@ -1,0 +1,529 @@
+//! The single-seat twin-tail carrier fighter, ported from src/jet.js: nose toward -Z, wheels touching y = -1.6.
+//! Control surfaces sit on hinge pivots; gear, hook, flames and lights animate. Any number can be spawned with
+//! `spawn_jet`: each follows its own `Pose` and `Anim` (craft.rs), and they share meshes and materials.
+
+use std::f32::consts::{FRAC_PI_2, PI};
+
+use bevy::light::NotShadowCaster;
+use bevy::prelude::*;
+
+use crate::geom::{airfoil_surface, cone_z, hemisphere, loft, prism, section, station_at, tube, MeshBuf, Station};
+use crate::craft::{Anim, Player, Pose};
+use crate::origin::{Frame, RenderOrigin};
+use crate::sim::Sim;
+
+/// Fuselage stations: z, half-width, top, bottom, centre y, superellipse exponent.
+const FUS: [[f32; 6]; 15] = [
+    [-8.25, 0.02, 0.02, 0.02, 0.04, 2.0],
+    [-7.9, 0.13, 0.12, 0.11, 0.04, 2.0],
+    [-7.3, 0.27, 0.25, 0.22, 0.05, 2.1],
+    [-6.5, 0.42, 0.39, 0.33, 0.06, 2.2],
+    [-5.6, 0.56, 0.52, 0.42, 0.07, 2.4],
+    [-4.7, 0.66, 0.62, 0.5, 0.08, 2.6],
+    [-3.6, 0.75, 0.69, 0.56, 0.09, 2.8],
+    [-2.4, 0.84, 0.72, 0.62, 0.08, 3.0],
+    [-1.0, 0.93, 0.71, 0.67, 0.05, 3.2],
+    [0.8, 0.99, 0.68, 0.69, 0.02, 3.4],
+    [2.6, 1.01, 0.64, 0.66, 0.0, 3.4],
+    [4.4, 1.01, 0.58, 0.6, 0.0, 3.4],
+    [6.2, 0.99, 0.52, 0.52, 0.0, 3.2],
+    [7.4, 0.97, 0.48, 0.47, 0.0, 3.0],
+    [8.1, 0.95, 0.46, 0.45, 0.0, 3.0],
+];
+
+#[derive(Component)]
+struct JetRoot;
+
+/// The aircraft (its `JetRoot`) a moving part belongs to.
+#[derive(Component, Clone, Copy)]
+struct PartOf(Entity);
+
+#[derive(Component, Clone, Copy)]
+enum Part {
+    Stab(f32),
+    Aileron(f32),
+    Flap,
+    Rudder,
+    Hook,
+    Gear,
+    Flame { core: bool },
+    Strobe,
+}
+
+/// A pivot's rest rotation; animation rotates about its local X (the hinge line).
+#[derive(Component)]
+struct Hinge(Quat);
+
+/// Each aircraft's own exhaust materials: their glow follows its throttle.
+#[derive(Component)]
+struct Glow {
+    burner: Handle<StandardMaterial>,
+    flame_outer: Handle<StandardMaterial>,
+    flame_core: Handle<StandardMaterial>,
+    /// The thrust and afterburner the materials were last set for.
+    shown: Option<(f32, f32)>,
+}
+
+impl Glow {
+    /// Whether the materials need changing for this thrust and afterburner. Touching a material makes the
+    /// renderer re-upload it, so only do it when the glow actually changes.
+    fn stale(&mut self, th: f32, ab: f32) -> bool {
+        let stale = self.shown != Some((th, ab));
+        self.shown = Some((th, ab));
+        stale
+    }
+}
+
+/// The materials every copy of the model shares.
+#[derive(Clone)]
+struct Mats {
+    skin: Handle<StandardMaterial>,
+    skin_flat: Handle<StandardMaterial>,
+    dark: Handle<StandardMaterial>,
+    intake: Handle<StandardMaterial>,
+    metal: Handle<StandardMaterial>,
+    tyre: Handle<StandardMaterial>,
+    hub: Handle<StandardMaterial>,
+    strut_m: Handle<StandardMaterial>,
+    white: Handle<StandardMaterial>,
+    frame: Handle<StandardMaterial>,
+    pit: Handle<StandardMaterial>,
+    helmet: Handle<StandardMaterial>,
+    visor: Handle<StandardMaterial>,
+    suit: Handle<StandardMaterial>,
+    radome: Handle<StandardMaterial>,
+    yellow: Handle<StandardMaterial>,
+    glass: Handle<StandardMaterial>,
+    nav_red: Handle<StandardMaterial>,
+    nav_green: Handle<StandardMaterial>,
+    nav_white: Handle<StandardMaterial>,
+}
+
+/// Shared materials, and the meshes in the order the builder makes them: the first `spawn_jet` fills `meshes`
+/// and later ones reuse them by position.
+#[derive(Resource)]
+pub struct JetKit {
+    mats: Mats,
+    meshes: Vec<Handle<Mesh>>,
+}
+
+impl JetKit {
+    pub fn new(mats: &mut Assets<StandardMaterial>) -> Self {
+        let mut mat = |c: u32, rough: f32, metal: f32| {
+            mats.add(StandardMaterial {
+                base_color: hex(c),
+                perceptual_roughness: rough,
+                metallic: metal,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            })
+        };
+        let skin_flat = mat(0x98a1a9, 0.55, 0.2);
+        let dark = mat(0x1c1e21, 0.7, 0.2);
+        let intake = mat(0x2a2d31, 0.8, 0.0);
+        let metal = mat(0x5e5852, 0.38, 0.85);
+        let tyre = mat(0x1b1b1b, 0.9, 0.0);
+        let hub = mat(0xd8d8d4, 0.4, 0.6);
+        let strut_m = mat(0xe6e6e2, 0.35, 0.7);
+        let white = mat(0xf2f2ee, 0.4, 0.1);
+        let frame = mat(0x7c858c, 0.5, 0.3);
+        let pit = mat(0x25292d, 0.85, 0.0);
+        let helmet = mat(0xe9e7de, 0.35, 0.0);
+        let visor = mat(0x1a1508, 0.05, 0.9);
+        let suit = mat(0x5a6048, 0.9, 0.0);
+        let radome = mat(0x8d949a, 0.45, 0.1);
+        let yellow = mat(0xe8c33a, 0.6, 0.0);
+        let skin = mats.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 0.55, metallic: 0.2, double_sided: true, cull_mode: None, ..default() });
+        let glass = mats.add(StandardMaterial {
+            base_color: hex(0x2a3a44).with_alpha(0.32),
+            perceptual_roughness: 0.04,
+            metallic: 0.6,
+            alpha_mode: AlphaMode::Blend,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        let mut bulb = |c: LinearRgba| mats.add(StandardMaterial { base_color: c.into(), unlit: true, ..default() });
+        let nav_red = bulb(LinearRgba::rgb(30.0, 1.0, 0.5));
+        let nav_green = bulb(LinearRgba::rgb(0.5, 30.0, 3.0));
+        let nav_white = bulb(LinearRgba::rgb(40.0, 40.0, 40.0));
+        let mats = Mats {
+            skin, skin_flat, dark, intake, metal, tyre, hub, strut_m, white, frame, pit, helmet, visor, suit, radome, yellow, glass,
+            nav_red, nav_green, nav_white,
+        };
+        Self { mats, meshes: vec![] }
+    }
+}
+
+pub struct JetPlugin;
+
+impl Plugin for JetPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(Startup, spawn_player).add_systems(Update, (place, animate).in_set(Frame::Place));
+    }
+}
+
+fn spawn_player(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>, sim: Res<Sim>) {
+    let mut kit = JetKit::new(&mut mats);
+    let (pos, q) = sim.pose(1.0);
+    let e = spawn_jet(&mut commands, &mut meshes, &mut mats, &mut kit, Pose { pos, q }, Anim::from_sim(&sim));
+    commands.entity(e).insert(Player);
+    commands.insert_resource(kit);
+}
+
+fn hex(c: u32) -> Color {
+    Color::srgb_u8((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+fn lin(c: u32) -> LinearRgba {
+    hex(c).to_linear()
+}
+
+struct Builder<'a, 'w, 's> {
+    commands: &'a mut Commands<'w, 's>,
+    meshes: &'a mut Assets<Mesh>,
+    shared: &'a mut Vec<Handle<Mesh>>,
+    next: usize,
+    root: Entity,
+}
+
+impl Builder<'_, '_, '_> {
+    fn group(&mut self, parent: Entity, t: Transform) -> Entity {
+        self.commands.spawn((t, Visibility::default(), ChildOf(parent))).id()
+    }
+    /// A mesh under `parent`. Copies after the first reuse the first copy's mesh made at this point in the build
+    /// (they still compute the geometry, which is cheap next to keeping one set per aircraft on the GPU).
+    fn put(&mut self, parent: Entity, mesh: Mesh, mat: &Handle<StandardMaterial>, t: Transform) -> Entity {
+        let m = match self.shared.get(self.next).cloned() {
+            Some(h) => h,
+            None => {
+                let h = self.meshes.add(mesh);
+                self.shared.push(h.clone());
+                h
+            }
+        };
+        self.next += 1;
+        self.commands.spawn((Mesh3d(m), MeshMaterial3d(mat.clone()), t, ChildOf(parent))).id()
+    }
+    fn buf(&mut self, parent: Entity, b: MeshBuf, mat: &Handle<StandardMaterial>) -> Entity {
+        self.put(parent, b.into_mesh(), mat, Transform::default())
+    }
+    /// A control surface on a hinge line h1 -> h2 (geometry in parent space).
+    fn hinged(&mut self, parent: Entity, b: MeshBuf, h1: Vec3, h2: Vec3, mat: &Handle<StandardMaterial>, prefer_y: bool, part: Part) {
+        let mut d = h2 - h1;
+        if (prefer_y && d.y < 0.0) || (!prefer_y && d.x < 0.0) {
+            d = -d;
+        }
+        let rot = Quat::from_rotation_arc(Vec3::X, d.normalize());
+        let inv = Mat4::from_rotation_translation(rot, h1).inverse();
+        let pivot = self.commands.spawn((Transform::from_translation(h1).with_rotation(rot), Visibility::default(), ChildOf(parent), Hinge(rot), part, PartOf(self.root))).id();
+        self.buf(pivot, b.transformed(inv), mat);
+    }
+    /// A wheel (tyre and hub) turning about X.
+    fn wheel(&mut self, parent: Entity, at: Vec3, r: f32, w: f32, tyre: &Handle<StandardMaterial>, hub: &Handle<StandardMaterial>) {
+        let t = Transform::from_translation(at).with_rotation(Quat::from_rotation_z(FRAC_PI_2));
+        self.put(parent, Cylinder::new(r, w).mesh().resolution(20).build(), tyre, t);
+        self.put(parent, Cylinder::new(r * 0.55, w * 1.04).mesh().resolution(16).build(), hub, t);
+    }
+    /// Cylinder of radius r from a to b.
+    fn strut(&mut self, parent: Entity, a: Vec3, b: Vec3, r: f32, mat: &Handle<StandardMaterial>) {
+        let d = b - a;
+        let t = Transform::from_translation(a + d * 0.5).with_rotation(Quat::from_rotation_arc(Vec3::Y, d.normalize()));
+        self.put(parent, Cylinder::new(r, d.length()).mesh().resolution(8).build(), mat, t);
+    }
+}
+
+/// Spawns one copy of the model at `pose` and returns its root.
+pub fn spawn_jet(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut Assets<StandardMaterial>, kit: &mut JetKit, pose: Pose, anim: Anim) -> Entity {
+    let Mats {
+        skin, skin_flat, dark, intake, metal, tyre, hub, strut_m, white, frame, pit, helmet, visor, suit, radome, yellow, glass,
+        nav_red, nav_green, nav_white,
+    } = kit.mats.clone();
+    let burner = mats.add(StandardMaterial { base_color: hex(0x2a2522), perceptual_roughness: 0.5, metallic: 0.7, ..default() });
+    let glow = |mats: &mut Assets<StandardMaterial>, c: LinearRgba| {
+        mats.add(StandardMaterial { base_color: c.into(), unlit: true, alpha_mode: AlphaMode::Add, double_sided: true, cull_mode: None, ..default() })
+    };
+    let flame_outer = glow(&mut *mats, LinearRgba::new(4.0, 1.2, 0.3, 0.5));
+    let flame_core = glow(&mut *mats, LinearRgba::new(1.6, 2.4, 4.0, 0.7));
+
+    let root = commands
+        .spawn((
+            JetRoot,
+            pose,
+            anim,
+            Glow { burner: burner.clone(), flame_outer: flame_outer.clone(), flame_core: flame_core.clone(), shown: None },
+            Transform::default(),
+            Visibility::default(),
+        ))
+        .id();
+    let mut b = Builder { commands, meshes, shared: &mut kit.meshes, next: 0, root };
+
+    /* fuselage, two-tone: darker grey on top */
+    let mut fus = loft(&FUS.map(|[z, w, t, bb, yc, n]| section(z, w, t, bb, yc, n, 40)), true, true);
+    let (top, bot) = (lin(0x8b949c), lin(0xaeb6bd));
+    fus.col = fus
+        .normals()
+        .iter()
+        .map(|n| {
+            let t = ((n.y + 0.25) / 0.6).clamp(0.0, 1.0);
+            let t = t * t * (3.0 - 2.0 * t);
+            let c = bot.mix(&top, t);
+            [c.red, c.green, c.blue, 1.0]
+        })
+        .collect();
+    b.buf(root, fus, &skin);
+    // radome tint over the first metre and a half, a hair proud of the skin
+    b.buf(root, loft(&FUS[..4].iter().map(|&[z, w, t, bb, yc, n]| section(z, w * 1.006, t * 1.006, bb * 1.006, yc, n, 40)).collect::<Vec<_>>(), true, false), &radome);
+    // dorsal spine behind the canopy
+    let spine: Vec<Vec<Vec3>> = [[-2.4, 0.08, 0.04], [-1.6, 0.36, 0.17], [0.5, 0.46, 0.22], [3.6, 0.4, 0.14], [5.4, 0.1, 0.02]]
+        .iter()
+        .map(|&[z, w, t]| {
+            let st = station_at(&FUS, z);
+            section(z, w, t, 0.06, st[2] + st[4] - 0.1, 2.4, 24)
+        })
+        .collect();
+    b.buf(root, loft(&spine, true, true), &skin_flat);
+
+    /* intakes under the LERX */
+    for s in [-1.0f32, 1.0] {
+        let rings: Vec<Vec<Vec3>> = [[-1.9, 0.3, 0.4], [-1.2, 0.34, 0.44], [0.4, 0.36, 0.44], [2.2, 0.28, 0.38], [3.6, 0.05, 0.1]]
+            .iter()
+            .map(|&[z, w, h]| section(z, w, h, h, -0.3, 3.2, 24).into_iter().map(|p| p + Vec3::X * s * 1.02).collect())
+            .collect();
+        b.buf(root, loft(&rings, false, true), &skin_flat);
+        b.put(root, Cuboid::new(0.56, 0.74, 0.01).into(), &dark, Transform::from_xyz(s * 1.02, -0.3, -1.88));
+        b.put(root, tube(0.26, 0.26, 0.6, 16).into_mesh(), &intake, Transform::from_xyz(s * 1.02, -0.3, -1.6).with_rotation(Quat::from_rotation_x(FRAC_PI_2)));
+    }
+
+    /* LERX strakes blending into the wing roots */
+    for s in [-1.0f32, 1.0] {
+        let poly: Vec<Vec2> = [[0.62, -5.6], [0.95, -4.0], [1.35, -2.6], [2.05, -0.9], [2.4, -0.4], [0.85, -0.4]]
+            .iter()
+            .map(|&[x, z]| Vec2::new(s * x, z))
+            .collect();
+        b.buf(root, prism(&poly, 0.08, 0.15), &skin_flat);
+    }
+
+    /* wings: 5% airfoil, 26° leading-edge sweep, slight anhedral */
+    let wing_map = |side: f32| move |s: f32, z: f32, t: f32| Vec3::new(side * s, 0.02 - (s - 0.95) * 0.05 + t, z);
+    let (wa, wb, wf) = (Station { s: 0.95, le: -0.8, chord: 4.4 }, Station { s: 3.4, le: 0.39, chord: 2.98 }, Station { s: 6.2, le: 1.76, chord: 1.6 });
+    let lerp_st = |a: Station, b2: Station, t: f32, s: f32| Station { s, le: a.le + (b2.le - a.le) * t, chord: a.chord + (b2.chord - a.chord) * t };
+    let wing_at = |s: f32| if s <= wb.s { lerp_st(wa, wb, (s - wa.s) / (wb.s - wa.s), s) } else { lerp_st(wb, wf, (s - wb.s) / (wf.s - wb.s), s) };
+    let (ail_s1, ail_s2, ail_c) = (3.7, 5.85, 0.55);
+    let (flap_s1, flap_s2, flap_c) = (1.3, 3.6, 0.78);
+    let cut = |s: f32, c: f32| { let w = wing_at(s); Station { s, le: w.le, chord: w.chord - c } };
+    let wing_st = [
+        wa, wing_at(flap_s1 - 0.01), cut(flap_s1, flap_c), cut(wb.s, flap_c), cut(flap_s2, flap_c), wing_at(flap_s2 + 0.01),
+        wing_at(ail_s1 - 0.01), cut(ail_s1, ail_c), cut(ail_s2, ail_c), wing_at(ail_s2 + 0.01), wf,
+    ];
+    let surface = |s1: f32, s2: f32, c: f32| -> [Station; 2] {
+        [s1 + 0.005, s2 - 0.005].map(|s| { let w = wing_at(s); Station { s, le: w.le + w.chord - c + 0.02, chord: c - 0.02 } })
+    };
+    for side in [-1.0f32, 1.0] {
+        let map = wing_map(side);
+        b.buf(root, airfoil_surface(&wing_st, 0.05, map), &skin_flat);
+        let st = surface(ail_s1, ail_s2, ail_c);
+        b.hinged(root, airfoil_surface(&st, 0.11, map), map(st[0].s, st[0].le, 0.0), map(st[1].s, st[1].le, 0.0), &skin_flat, false, Part::Aileron(side));
+        let st = surface(flap_s1, flap_s2, flap_c);
+        b.hinged(root, airfoil_surface(&st, 0.1, map), map(st[0].s, st[0].le, 0.0), map(st[1].s, st[1].le, 0.0), &skin_flat, false, Part::Flap);
+    }
+
+    /* wingtip rails and missiles */
+    let mut navs: Vec<(Vec3, Handle<StandardMaterial>, bool)> = vec![];
+    for side in [-1.0f32, 1.0] {
+        let (x, y) = (side * 6.26, -0.27);
+        b.put(root, Cuboid::new(0.1, 0.12, 2.6).into(), &skin_flat, Transform::from_xyz(x, y, 2.5));
+        b.put(root, Cylinder::new(0.064, 2.8).mesh().resolution(12).build(), &white, Transform::from_xyz(x, y - 0.12, 2.1).with_rotation(Quat::from_rotation_x(FRAC_PI_2)));
+        b.put(root, cone_z(0.064, 0.32, 12).into_mesh(), &dark, Transform::from_xyz(x, y - 0.12, 0.7).with_rotation(Quat::from_rotation_y(PI)));
+        for k in 0..4 {
+            let a = k as f32 * FRAC_PI_2 + PI / 4.0;
+            let rot = Quat::from_rotation_z(a - FRAC_PI_2);
+            b.put(root, Cuboid::new(0.01, 0.2, 0.3).into(), &white, Transform::from_xyz(x + a.cos() * 0.11, y - 0.12 + a.sin() * 0.11, 3.3).with_rotation(rot));
+            b.put(root, Cuboid::new(0.01, 0.14, 0.12).into(), &white, Transform::from_xyz(x + a.cos() * 0.09, y - 0.12 + a.sin() * 0.09, 1.0).with_rotation(rot));
+        }
+        navs.push((Vec3::new(side * 6.2, -0.2, 1.9), if side < 0.0 { nav_red.clone() } else { nav_green.clone() }, false));
+    }
+
+    /* centreline fuel tank */
+    let tank: Vec<Vec<Vec3>> = [[-2.4, 0.02], [-1.9, 0.24], [-1.0, 0.36], [1.6, 0.36], [2.8, 0.2], [3.3, 0.02]]
+        .iter()
+        .map(|&[z, r]| section(z, r, r, r, -1.1, 2.0, 20))
+        .collect();
+    b.buf(root, loft(&tank, true, true), &skin_flat);
+    b.put(root, Cuboid::new(0.08, 0.35, 1.6).into(), &skin_flat, Transform::from_xyz(0.0, -0.78, 0.4));
+
+    /* twin vertical tails, canted out 20° */
+    for side in [-1.0f32, 1.0] {
+        let g = b.group(root, Transform::from_xyz(side * 0.72, 0.42, 0.0).with_rotation(Quat::from_rotation_z(-side * 0.35)));
+        let (f0, f1, f2) = (Station { s: 0.0, le: 3.4, chord: 3.8 }, Station { s: 1.5, le: 4.45, chord: 2.7 }, Station { s: 3.0, le: 5.5, chord: 1.45 });
+        let fin_at = |s: f32| if s <= f1.s { lerp_st(f0, f1, s / f1.s, s) } else { lerp_st(f1, f2, (s - f1.s) / (f2.s - f1.s), s) };
+        let (r_s1, r_s2, r_c) = (0.3, 1.8, 0.7);
+        let rcut = |s: f32| { let w = fin_at(s); Station { s, le: w.le, chord: w.chord - r_c } };
+        let fin_map = |s: f32, z: f32, t: f32| Vec3::new(t, s, z);
+        b.buf(g, airfoil_surface(&[f0, fin_at(r_s1 - 0.01), rcut(r_s1), rcut(f1.s), rcut(r_s2), fin_at(r_s2 + 0.01), f2], 0.045, fin_map), &skin_flat);
+        let rst = [r_s1 + 0.005, r_s2 - 0.005].map(|s| { let w = fin_at(s); Station { s, le: w.le + w.chord - r_c + 0.02, chord: r_c - 0.02 } });
+        b.hinged(g, airfoil_surface(&rst, 0.1, fin_map), fin_map(rst[0].s, rst[0].le, 0.0), fin_map(rst[1].s, rst[1].le, 0.0), &skin_flat, true, Part::Rudder);
+        navs.push((Vec3::new(side * 0.72 + side * 1.05, 0.42 + 2.85, 6.9), nav_white.clone(), true));
+    }
+
+    /* stabilators on pivots */
+    for side in [-1.0f32, 1.0] {
+        let pivot = b.commands.spawn((Transform::from_xyz(side * 1.1, -0.05, 6.6), Visibility::default(), ChildOf(root), Hinge(Quat::IDENTITY), Part::Stab(side), PartOf(root))).id();
+        let st = [Station { s: 0.0, le: -1.3, chord: 2.8 }, Station { s: 2.45, le: 0.95, chord: 1.1 }];
+        b.buf(pivot, airfoil_surface(&st, 0.04, |s, z, t| Vec3::new(side * s, t - s * 0.02, z)), &skin_flat);
+    }
+
+    /* engine nozzles and afterburner flames */
+    for side in [-1.0f32, 1.0] {
+        let x = side * 0.5;
+        let along = Quat::from_rotation_x(FRAC_PI_2);
+        b.put(root, tube(0.4, 0.45, 0.95, 20).into_mesh(), &metal, Transform::from_xyz(x, -0.02, 8.45).with_rotation(along));
+        b.put(root, tube(0.435, 0.465, 0.96, 12).into_mesh(), &metal, Transform::from_xyz(x, -0.02, 8.44).with_rotation(along));
+        b.put(root, Cylinder::new(0.39, 0.01).mesh().resolution(20).build(), &burner, Transform::from_xyz(x, -0.02, 8.2).with_rotation(along));
+        let fg = b.group(root, Transform::from_xyz(x, -0.02, 8.9));
+        for (r, core, m) in [(0.38, false, &flame_outer), (0.24, true, &flame_core)] {
+            let e = b.put(fg, cone_z(r, 1.0, 20).into_mesh(), m, Transform::default());
+            b.commands.entity(e).insert((Part::Flame { core }, PartOf(root), NotShadowCaster));
+        }
+    }
+
+    /* canopy */
+    let canopy = b.group(root, Transform::from_xyz(0.0, 0.52, -2.2));
+    let bubble = b.put(canopy, hemisphere(40, 20).into_mesh(), &glass, Transform::from_xyz(0.0, 0.0, -1.6).with_scale(Vec3::new(0.56, 0.68, 1.6)));
+    b.commands.entity(bubble).insert(NotShadowCaster);
+    b.put(canopy, Torus { minor_radius: 0.03, major_radius: 1.0 }.into(), &frame, Transform::from_xyz(0.0, 0.01, -1.6).with_scale(Vec3::new(0.56, 1.0, 1.6)));
+
+    /* pilot */
+    b.put(root, Cuboid::new(0.7, 0.1, 0.45).into(), &pit, Transform::from_xyz(0.0, 0.76, -4.75));
+    b.put(root, Cuboid::new(0.5, 0.5, 0.25).into(), &pit, Transform::from_xyz(0.0, 0.85, -3.55));
+    b.put(root, Sphere::new(0.15).mesh().uv(16, 12), &helmet, Transform::from_xyz(0.0, 1.0, -3.85));
+    b.put(root, Sphere::new(0.1).mesh().uv(16, 12), &visor, Transform::from_xyz(0.0, 0.99, -3.93).with_scale(Vec3::new(1.25, 0.7, 0.8)));
+    b.put(root, Cuboid::new(0.45, 0.35, 0.3).into(), &suit, Transform::from_xyz(0.0, 0.75, -3.8));
+
+    /* landing gear */
+    let gear = b.group(root, Transform::default());
+    b.commands.entity(gear).insert((Part::Gear, PartOf(root)));
+    b.strut(gear, Vec3::new(0.0, -0.4, -5.0), Vec3::new(0.0, -1.34, -5.12), 0.07, &strut_m);
+    b.wheel(gear, Vec3::new(-0.17, -1.35, -5.12), 0.25, 0.16, &tyre, &hub);
+    b.wheel(gear, Vec3::new(0.17, -1.35, -5.12), 0.25, 0.16, &tyre, &hub);
+    b.strut(gear, Vec3::new(0.0, -1.2, -5.1), Vec3::new(0.0, -1.4, -5.7), 0.03, &strut_m);
+    b.put(gear, Cuboid::new(0.03, 0.55, 1.1).into(), &skin_flat, Transform::from_xyz(0.3, -0.62, -5.0));
+    for s in [-1.0f32, 1.0] {
+        b.strut(gear, Vec3::new(s, -0.42, 1.0), Vec3::new(s * 1.55, -1.22, 1.3), 0.08, &strut_m);
+        b.strut(gear, Vec3::new(s, -0.42, 2.0), Vec3::new(s * 1.52, -1.1, 1.35), 0.045, &strut_m);
+        b.wheel(gear, Vec3::new(s * 1.62, -1.22, 1.3), 0.38, 0.26, &tyre, &hub);
+        b.put(gear, Cuboid::new(0.03, 0.62, 1.2).into(), &skin_flat, Transform::from_xyz(s * 1.3, -0.75, 1.5).with_rotation(Quat::from_rotation_z(s * 0.25)));
+    }
+
+    /* arresting hook: stowed flat, swings down ~30° */
+    let hook = b.commands.spawn((Transform::from_xyz(0.0, -0.45, 6.0), Visibility::default(), ChildOf(root), Hinge(Quat::IDENTITY), Part::Hook, PartOf(root))).id();
+    b.strut(hook, Vec3::ZERO, Vec3::new(0.0, -0.85, 2.1), 0.05, &dark);
+    b.put(hook, Cuboid::new(0.14, 0.1, 0.26).into(), &dark, Transform::from_xyz(0.0, -0.88, 2.16));
+    b.put(hook, Cuboid::new(0.15, 0.05, 0.08).into(), &yellow, Transform::from_xyz(0.0, -0.84, 1.9));
+
+    /* navigation lights and strobes */
+    for (p, m, strobe) in navs {
+        let e = b.put(root, Sphere::new(0.05).mesh().uv(8, 6), &m, Transform::from_translation(p));
+        b.commands.entity(e).insert(NotShadowCaster);
+        if strobe {
+            b.commands.entity(e).insert((Part::Strobe, PartOf(root)));
+        }
+    }
+
+    root
+}
+
+fn place(origin: Res<RenderOrigin>, mut q: Query<(&Pose, &mut Transform), With<JetRoot>>) {
+    for (pose, mut t) in &mut q {
+        t.translation = origin.local(pose.pos);
+        t.rotation = origin.local_rot(pose.q);
+    }
+}
+
+fn animate(
+    time: Res<Time>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut crafts: Query<(&Anim, &mut Glow)>,
+    mut parts: Query<(&PartOf, &Part, &mut Transform, &mut Visibility, Option<&Hinge>)>,
+) {
+    let t = time.elapsed_secs();
+    let flick = 0.92 + 0.16 * (t * 37.0).sin().abs();
+    let strobe = t % 1.2 < 0.06;
+    for (of, part, mut tf, mut vis, hinge) in &mut parts {
+        let Ok((a, _)) = crafts.get(of.0) else { continue };
+        let (elev, ail, rud, th, ab) = (a.elev, a.ail, a.rud, a.thrust, a.burner);
+        let base = hinge.map(|h| h.0).unwrap_or(Quat::IDENTITY);
+        match *part {
+            Part::Stab(side) => tf.rotation = base * Quat::from_rotation_x(-elev * 0.3 + side * -ail * 0.15),
+            Part::Aileron(side) => tf.rotation = base * Quat::from_rotation_x(-side * ail * 0.38),
+            Part::Flap => tf.rotation = base * Quat::from_rotation_x(a.flap_deg.to_radians()),
+            Part::Rudder => tf.rotation = base * Quat::from_rotation_x(rud * 0.45),
+            Part::Hook => tf.rotation = base * Quat::from_rotation_x(-0.38 + a.hook * 0.52),
+            Part::Gear => {
+                let g = a.gear;
+                *vis = if g > 0.03 { Visibility::Inherited } else { Visibility::Hidden };
+                tf.scale.y = 0.04 + 0.96 * g;
+            }
+            Part::Flame { core } => {
+                *vis = if th > 0.03 { Visibility::Inherited } else { Visibility::Hidden };
+                let len = if core { (0.5 + th * 1.2 + ab * 1.6) * flick } else { (0.6 + th * 1.6 + ab * 3.2) * flick };
+                let w = if core { 1.0 } else { 0.8 + ab * 0.25 };
+                tf.scale = Vec3::new(w, w, len);
+            }
+            Part::Strobe => *vis = if strobe { Visibility::Inherited } else { Visibility::Hidden },
+        }
+    }
+    for (a, mut glow) in &mut crafts {
+        let (th, ab) = (a.thrust, a.burner);
+        if !glow.stale(th, ab) {
+            continue;
+        }
+        if let Some(mut m) = mats.get_mut(&glow.burner) {
+            m.emissive = LinearRgba::new(1.0, 0.35, 0.1, 1.0) * (th * 1.5 + ab * 2.0) * 4.0;
+        }
+        if let Some(mut m) = mats.get_mut(&glow.flame_outer) {
+            m.base_color = LinearRgba::new(4.0, if ab > 0.0 { 1.5 } else { 1.1 }, 0.3, 0.18 + th * 0.35 + ab * 0.3).into();
+        }
+        if let Some(mut m) = mats.get_mut(&glow.flame_core) {
+            m.base_color = LinearRgba::new(1.6, 2.4, 4.0, 0.35 + th * 0.4).into();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy::ecs::system::RunSystemOnce;
+
+    use super::*;
+
+    #[test]
+    fn each_aircraft_moves_only_its_own_parts() {
+        let mut world = World::new();
+        world.insert_resource(Time::<()>::default());
+        world.insert_resource(Assets::<StandardMaterial>::default());
+        let glow = || Glow { burner: Handle::default(), flame_outer: Handle::default(), flame_core: Handle::default(), shown: None };
+        let down = world.spawn((Anim { gear: 1.0, ail: 0.5, ..default() }, glow())).id();
+        let up = world.spawn((Anim { gear: 0.0, ..default() }, glow())).id();
+        let part = |world: &mut World, part: Part, of: Entity| world.spawn((part, PartOf(of), Transform::default(), Visibility::default())).id();
+        let (gear_down, gear_up) = (part(&mut world, Part::Gear, down), part(&mut world, Part::Gear, up));
+        let (ail_down, ail_up) = (part(&mut world, Part::Aileron(1.0), down), part(&mut world, Part::Aileron(1.0), up));
+        world.run_system_once(animate).unwrap();
+
+        assert_eq!(world.get::<Visibility>(gear_down), Some(&Visibility::Inherited));
+        assert_eq!(world.get::<Transform>(gear_down).unwrap().scale.y, 1.0);
+        assert_eq!(world.get::<Visibility>(gear_up), Some(&Visibility::Hidden));
+        assert!(world.get::<Transform>(ail_down).unwrap().rotation.angle_between(Quat::IDENTITY) > 0.1);
+        assert_eq!(world.get::<Transform>(ail_up).unwrap().rotation, Quat::IDENTITY);
+    }
+
+    #[test]
+    fn glow_only_changes_when_the_throttle_does() {
+        let mut g = Glow { burner: Handle::default(), flame_outer: Handle::default(), flame_core: Handle::default(), shown: None };
+        assert!(g.stale(0.5, 0.0), "first frame sets the materials");
+        assert!(!g.stale(0.5, 0.0));
+        assert!(g.stale(0.6, 0.0));
+        assert!(g.stale(0.6, 0.2));
+        assert!(!g.stale(0.6, 0.2));
+    }
+}
