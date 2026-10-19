@@ -40,9 +40,7 @@ pub struct TileSource {
 
 impl TileSource {
     fn discover() -> Self {
-        let root = std::env::var_os("CIRCUIT_TILES")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../tiles")));
+        let root = crate::paths::tiles_dir();
         match std::fs::read(root.join("manifest.json")).map_err(|e| e.to_string()).and_then(|b| {
             serde_json::from_slice::<Manifest>(&b).map_err(|e| e.to_string())
         }) {

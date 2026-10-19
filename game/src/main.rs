@@ -1,6 +1,9 @@
 //! Circuit: a native jet flight game on a round, streamed Earth. Bevy renders through wgpu, which on macOS
 //! means Metal; the startup log prints the adapter (look for `backend: Metal`).
 
+// Release builds on Windows open no console window next to the game.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod aircraft;
 mod airports;
 mod camera;
@@ -17,6 +20,7 @@ mod jet;
 mod menu;
 mod origin;
 mod pacing;
+mod paths;
 mod plan;
 mod sim;
 mod sky;

@@ -3,7 +3,6 @@
 //! landing scores and saved settings, plus every in-flight key that isn't a flight control.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use bevy::math::DVec2;
 use bevy::prelude::*;
@@ -205,18 +204,13 @@ impl Game {
 
 /* ---------- saved files ---------- */
 
-fn data_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/Circuit"))
-}
-
 fn load_json<T: for<'de> Deserialize<'de>>(name: &str) -> Option<T> {
-    let bytes = std::fs::read(data_dir()?.join(name)).ok()?;
+    let bytes = std::fs::read(crate::paths::data_dir()?.join(name)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
 fn save_json<T: Serialize>(name: &str, v: &T) {
-    let Some(dir) = data_dir() else { return };
+    let Some(dir) = crate::paths::data_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(s) = serde_json::to_vec_pretty(v) {
         let _ = std::fs::write(dir.join(name), s);
