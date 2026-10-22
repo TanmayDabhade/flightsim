@@ -6,13 +6,18 @@
 //! pitch are inside the aircraft's limits; anything else is a crash. On the ground the ground-roll model takes over
 //! until lift-off. A light aircraft pulled past its ultimate load (1.5 x the limit) breaks up.
 //! What happens is reported as `SimEvent`s for the game layer (radio, scores, the tower) to act on.
+//!
+//! The carrier's flight deck (fleet.rs) is a surface like a runway, with a catapult that throws the jet off the
+//! bow and wires that stop it when the hook is down. No part of the aircraft may enter a building or a ship:
+//! taxiing into one stops you short, anything faster is a crash.
 
 use bevy::math::{DQuat, DVec3};
 use bevy::prelude::*;
 
 use crate::aircraft::{Aircraft, Class};
 use crate::airports::{AirportSet, Airports, Pave, PAVE_H};
-use crate::craft::{Anim, Player, Pose};
+use crate::craft::{Anim, Player, Pose, HULL};
+use crate::fleet::{self, FLEET};
 use crate::flight::{self, State, G};
 use crate::game::{Game, Screen};
 use crate::geo;
@@ -22,6 +27,22 @@ use crate::tiles::TileCache;
 
 /// "Took off" once this high above the ground (300 ft), as in the JS version.
 pub const TAKEOFF_AGL: f64 = 91.0;
+/// The catapult fires after this long at (nearly) full power, then adds this acceleration down its track: with
+/// the engines that is about 160 kt at the end of the 94 m stroke.
+const CAT_POWER: f64 = 0.9;
+const CAT_HOLD: f64 = 1.5;
+const CAT_ACCEL: f64 = 34.0;
+/// An arrested landing stops at about 3 g.
+const TRAP_DECEL: f64 = 30.0;
+/// Rolling off the deck edge at flying speed, the nose is at least this high (the Hornet's flight controls set
+/// the take-off attitude off the catapult by themselves).
+const EDGE_PITCH: f64 = 0.15;
+/// Sink rates on the deck may be this much firmer than the aircraft's runway limit, as carrier landings are.
+const DECK_FPM: f64 = 1.4;
+/// Taxiing into something below this speed stops you short of it; above it, it's a crash.
+const BUMP_SPEED: f64 = 6.0;
+/// Turning on the spot with differential braking and a little power, rad/s at full rudder.
+const PIVOT_RATE: f64 = 0.35;
 
 /// What the wheels are over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +50,8 @@ pub enum Under {
     Terrain,
     Water,
     Pavement(Pave),
+    /// The carrier's flight deck.
+    Deck,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -41,10 +64,11 @@ pub struct Surface {
 
 impl Surface {
     pub fn paved(&self) -> bool {
-        matches!(self.under, Under::Pavement(_))
+        matches!(self.under, Under::Pavement(_) | Under::Deck)
     }
+    /// On a runway or the flight deck: somewhere to take off from.
     pub fn on_runway(&self) -> bool {
-        self.under == Under::Pavement(Pave::Runway)
+        matches!(self.under, Under::Pavement(Pave::Runway) | Under::Deck)
     }
 }
 
@@ -58,6 +82,22 @@ pub enum SimEvent {
     Liftoff,
     /// First time above 300 ft since leaving the ground.
     TookOff,
+    /// The catapult fired.
+    Launch,
+    /// The hook caught a wire (1 to 4).
+    Trap { wire: u32 },
+    /// Touched down on the deck without catching a wire and rolled off the angle, flying.
+    Bolter,
+    /// Taxiing into something stopped the aircraft short.
+    Blocked,
+}
+
+/// Hooked up to the catapult: waiting for full power, then on the stroke with `left` metres to go.
+#[derive(Clone, Copy, Debug)]
+pub struct Cat {
+    pub fired: bool,
+    pub hold: f64,
+    pub left: f64,
 }
 
 #[derive(Resource, Clone)]
@@ -74,6 +114,11 @@ pub struct Sim {
     /// Rolling out after a touchdown, until slowed to taxi speed.
     pub rollout: bool,
     pub took_off: bool,
+    /// On the carrier's catapult.
+    pub cat: Option<Cat>,
+    /// Caught by an arresting wire and being pulled up; the wire it was.
+    pub trap: bool,
+    pub wire: Option<u32>,
     /// Seconds since the flight started.
     pub time: f64,
     pub events: Vec<SimEvent>,
@@ -96,6 +141,9 @@ impl Sim {
             surf: Surface { h: 0.0, under: Under::Terrain, airport: None, runway: None },
             rollout: false,
             took_off: false,
+            cat: None,
+            trap: false,
+            wire: None,
             time: 0.0,
             events: vec![],
         }
@@ -172,6 +220,9 @@ impl Sim {
 
 /// The ground under a point: airport pavement wins, then the terrain tiles (levelled around airports).
 pub fn surface(cache: &TileCache, airports: &AirportSet, lat: f64, lon: f64) -> Surface {
+    if FLEET.deck_at(lat, lon).is_some() {
+        return Surface { h: fleet::DECK_H, under: Under::Deck, airport: None, runway: None };
+    }
     if let Some((i, p)) = airports.pavement(lat, lon) {
         let ap = &airports.list[i];
         let runway = if p == Pave::Runway { ap.runway_at(ap.local(lat, lon)) } else { None };
@@ -182,9 +233,34 @@ pub fn surface(cache: &TileCache, airports: &AirportSet, lat: f64, lon: f64) -> 
     Surface { h, under: if water { Under::Water } else { Under::Terrain }, airport: None, runway: None }
 }
 
+/// Whether a point is inside an airport building or a ship.
+pub fn solid(airports: &AirportSet, lat: f64, lon: f64, h: f64) -> bool {
+    airports.building_top(lat, lon).is_some_and(|top| h < top) || FLEET.inside(lat, lon, h)
+}
+
+/// What an aircraft at `pos` with attitude `q` (body -> ECEF) has run into, if anything.
+pub fn hit(airports: &AirportSet, pos: DVec3, q: DQuat) -> Option<&'static str> {
+    HULL.iter().find_map(|b| {
+        let g = geo::from_ecef(pos + q * *b);
+        if airports.building_top(g.lat, g.lon).is_some_and(|top| g.h < top) {
+            Some("a building")
+        } else if FLEET.inside(g.lat, g.lon, g.h) {
+            Some("a ship")
+        } else {
+            None
+        }
+    })
+}
+
+/// Rolling velocity in the local frame from a ground state's speed, heading and pitch (as `step_ground` sets it).
+fn roll_v(fs: &State) -> DVec3 {
+    DVec3::new(-fs.yaw.sin(), 0.0, -fs.yaw.cos()) * (fs.speed * fs.pitch.cos())
+}
+
 /// Why a touchdown is a crash, if it is one, by the aircraft's limits.
 fn touchdown_fault(fs: &State, under: Under) -> Option<String> {
     let td = &fs.ac.touchdown;
+    let lim = if under == Under::Deck { td.fpm * DECK_FPM } else { td.fpm };
     let gear_ok = !fs.ac.retractable() || fs.gear_pos >= 0.97;
     let fpm = -fs.vs * 196.85;
     let why = match under {
@@ -199,10 +275,10 @@ fn touchdown_fault(fs: &State, under: Under) -> Option<String> {
         }
         Under::Terrain => "You touched down off the runway.",
         Under::Pavement(p) if p != Pave::Runway => "You touched down off the runway.",
-        _ if fpm > td.fpm * 2.0 => "You hit the runway far too hard.",
-        _ if fpm > td.fpm => {
-            let aim = (td.fpm * 2.0 / 3.0 / 100.0).round() * 100.0;
-            return Some(format!("Too hard: more than {:.0} ft/min at touchdown. Aim for under {aim:.0}.", td.fpm));
+        _ if fpm > lim * 2.0 => "You hit the runway far too hard.",
+        _ if fpm > lim => {
+            let aim = (lim * 2.0 / 3.0 / 100.0).round() * 100.0;
+            return Some(format!("Too hard: more than {lim:.0} ft/min at touchdown. Aim for under {aim:.0}."));
         }
         _ if fs.roll.abs() > td.bank_deg.to_radians() => "A wing tip struck the runway. Level the wings before touchdown.",
         _ if fs.pitch < -td.nose_deg.to_radians() => "You landed nose-first. Raise the nose slightly just before touchdown.",
@@ -246,15 +322,59 @@ fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, ai
 
     if s.fs.on_ground {
         let paved = s.surf.paved();
-        let lift = flight::step_ground(&mut s.fs, dt, paved, controls.brake);
+        let (yaw0, pitch0) = (s.fs.yaw, s.fs.pitch);
+        let holding = s.cat.is_some_and(|c| !c.fired);
+        let lift = flight::step_ground(&mut s.fs, dt, paved, controls.brake || holding);
+        if let Some(cat) = &mut s.cat {
+            // on the catapult: held until it has had full power for a moment, then thrown down the track, straight
+            if !cat.fired {
+                cat.hold = if s.fs.throttle >= CAT_POWER { cat.hold + dt } else { 0.0 };
+                if cat.hold >= CAT_HOLD {
+                    cat.fired = true;
+                    s.events.push(SimEvent::Launch);
+                }
+                s.fs.speed = 0.0;
+            } else {
+                s.fs.speed += CAT_ACCEL * dt;
+                cat.left -= s.fs.speed * dt;
+            }
+            let pitch = s.fs.pitch;
+            flight::set_attitude(&mut s.fs, yaw0, pitch, 0.0);
+        }
+        if s.cat.is_some_and(|c| c.fired && c.left <= 0.0) {
+            s.cat = None;
+        }
+        if s.trap {
+            s.fs.speed = (s.fs.speed - TRAP_DECEL * dt).max(0.0);
+        } else if s.cat.is_none() && s.fs.speed < 1.0 && s.fs.throttle > 0.02 {
+            // nearly stopped with a little power: turn on the spot (differential braking)
+            let steer = (s.fs.rud + s.fs.ail * 0.5).clamp(-1.0, 1.0);
+            let (yaw, pitch) = (s.fs.yaw - steer * PIVOT_RATE * dt, s.fs.pitch);
+            flight::set_attitude(&mut s.fs, yaw, pitch, 0.0);
+        }
+        s.fs.v = roll_v(&s.fs);
         s.v = m.transpose() * s.fs.v;
         s.q = (r.inverse() * s.fs.q).normalize();
         s.pos += s.v * dt;
         let g = geo::from_ecef(s.pos);
         let here = surface(&cache, airports, g.lat, g.lon);
+        if s.surf.under == Under::Deck && here.under != Under::Deck {
+            // over the edge of the flight deck: off the bow after a launch, off the angle after a bolter
+            let bolter = s.rollout;
+            if s.fs.speed > 45.0 {
+                s.fs.pitch = s.fs.pitch.max(EDGE_PITCH);
+            }
+            flight::to_air(&mut s.fs);
+            s.v = m.transpose() * s.fs.v;
+            s.q = (r.inverse() * s.fs.q).normalize();
+            s.surf = here;
+            (s.cat, s.trap, s.rollout) = (None, false, false);
+            s.events.push(if bolter { SimEvent::Bolter } else { SimEvent::Liftoff });
+            return;
+        }
         s.pos = geo::to_ecef(g.lat, g.lon, here.h + gear_h);
         s.surf = here;
-        if lift > G * 1.02 && s.fs.elev > 0.0 {
+        if lift > G * 1.02 && s.fs.elev > 0.0 && s.cat.is_none() {
             if !here.on_runway() {
                 s.crash("Take off from a runway, not the taxiway.");
                 return;
@@ -265,9 +385,30 @@ fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, ai
             s.events.push(SimEvent::Liftoff);
             return;
         }
-        if s.fs.speed > 0.5 && airports.building_top(g.lat, g.lon).is_some_and(|top| top > here.h + 2.0) {
-            s.crash("You taxied into a building.");
+        if let Some(what) = hit(airports, s.pos, s.q) {
+            if s.fs.speed > BUMP_SPEED {
+                s.crash(&format!("You taxied into {what}."));
+                return;
+            }
+            // stop short: keep a turn on the spot if that alone is clear, otherwise undo the whole step
+            if hit(airports, s.prev_pos, s.q).is_some() {
+                s.q = s.prev_q;
+                flight::set_attitude(&mut s.fs, yaw0, pitch0, 0.0);
+            }
+            s.pos = s.prev_pos;
+            s.fs.speed = 0.0;
+            s.fs.v = DVec3::ZERO;
+            s.v = DVec3::ZERO;
+            s.events.push(SimEvent::Blocked);
             return;
+        }
+        if s.rollout && !s.trap && here.under == Under::Deck && s.fs.hook_pos > 0.9
+            && let Some((_, p)) = FLEET.deck_at(g.lat, g.lon)
+            && let Some(wire) = fleet::wire_at(p)
+        {
+            s.trap = true;
+            s.wire = Some(wire);
+            s.events.push(SimEvent::Trap { wire });
         }
         match here.under {
             Under::Water => s.crash("You rolled into the water."),
@@ -275,6 +416,13 @@ fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, ai
             Under::Pavement(_) if s.rollout && s.fs.speed < 16.0 => {
                 s.rollout = false;
                 s.events.push(SimEvent::Landed { airport: here.airport });
+            }
+            Under::Deck if s.rollout && s.fs.speed < 0.5 => {
+                if s.trap {
+                    s.fs.throttle = 0.0; // throttle to idle once the wire has you
+                }
+                (s.rollout, s.trap) = (false, false);
+                s.events.push(SimEvent::Landed { airport: None });
             }
             _ => {}
         }
@@ -294,10 +442,12 @@ fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, ai
     let g = geo::from_ecef(s.pos);
     let here = surface(&cache, airports, g.lat, g.lon);
     s.surf = here;
-    if let Some(top) = airports.building_top(g.lat, g.lon)
-        && g.h - gear_h < top
-    {
-        s.crash("You flew into a building.");
+    if let Some(what) = hit(airports, s.pos, s.q) {
+        s.crash(&format!("You flew into {what}."));
+        return;
+    }
+    if here.under == Under::Deck && g.h - gear_h < here.h - 2.0 {
+        s.crash("You flew into the side of the ship.");
         return;
     }
     if !s.took_off && g.h - gear_h - here.h > TAKEOFF_AGL {
@@ -344,6 +494,7 @@ pub fn follow(sim: Res<Sim>, time: Res<Time<Fixed>>, player: Option<Single<(&mut
 mod tests {
     use super::*;
     use crate::aircraft::{C172, F18};
+    use crate::airports::AirportSet;
 
     fn fs(vs: f64, roll: f64, pitch: f64, gear: f64) -> State {
         let mut s = State::default();
@@ -378,6 +529,117 @@ mod tests {
         let mut s = State::new(&C172);
         (s.vs, s.pitch, s.gear, s.gear_pos) = (-2.0, 0.08, false, 0.0);
         assert_eq!(touchdown_fault(&s, rw), None);
+    }
+
+    #[test]
+    fn the_deck_takes_firmer_landings_than_a_runway() {
+        let mut h = State::new(&F18);
+        (h.vs, h.pitch, h.gear, h.gear_pos) = (-1100.0 / 196.85, 0.08, true, 1.0);
+        assert!(touchdown_fault(&h, Under::Pavement(Pave::Runway)).unwrap().contains("900 ft/min"));
+        assert_eq!(touchdown_fault(&h, Under::Deck), None);
+        h.vs = -2000.0 / 196.85;
+        assert!(touchdown_fault(&h, Under::Deck).is_some());
+    }
+
+    /// A world with no terrain tiles or airports (the ground is at sea level), the fleet in the Bay, and `sim`.
+    fn world(sim: Sim, throttle: f64) -> bevy::ecs::world::World {
+        let mut w = bevy::ecs::world::World::new();
+        let mut t = Time::<()>::default();
+        t.advance_by(std::time::Duration::from_secs_f64(1.0 / 60.0));
+        w.insert_resource(t);
+        w.insert_resource(TileCache::default());
+        w.insert_resource(Airports::default());
+        let mut c = Controls::default();
+        c.input.throttle = throttle;
+        w.insert_resource(c);
+        w.insert_resource(sim);
+        w
+    }
+
+    fn run(w: &mut bevy::ecs::world::World, secs: f64) -> Vec<SimEvent> {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut evs = vec![];
+        for _ in 0..(secs * 60.0) as usize {
+            w.run_system_once(step).unwrap();
+            evs.extend(w.resource_mut::<Sim>().events.drain(..));
+        }
+        evs
+    }
+
+    fn on_deck(p: bevy::math::DVec2, hdg: f64) -> Sim {
+        let c = FLEET.carrier();
+        let (lat, lon) = c.geo_of(p);
+        let surf = Surface { h: fleet::DECK_H, under: Under::Deck, airport: None, runway: None };
+        Sim::parked(&F18, lat, lon, fleet::DECK_H, hdg, surf)
+    }
+
+    #[test]
+    fn the_catapult_waits_for_full_power_then_launches_the_jet_off_the_bow() {
+        let mut sim = on_deck(bevy::math::DVec2::new(fleet::CAT_X, fleet::CAT_Y), FLEET.carrier().hdg);
+        sim.cat = Some(Cat { fired: false, hold: 0.0, left: fleet::CAT_STROKE });
+        // no power: it stays put
+        let mut w = world(sim.clone(), 0.0);
+        run(&mut w, 3.0);
+        assert!(w.resource::<Sim>().fs.speed == 0.0 && !w.resource::<Sim>().cat.unwrap().fired);
+        // full power: fires, leaves the bow flying, and climbs away from the water
+        let mut w = world(sim, 1.0);
+        let evs = run(&mut w, 12.0);
+        let s = w.resource::<Sim>();
+        assert!(!s.crashed, "{evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, SimEvent::Launch)));
+        assert!(evs.iter().any(|e| matches!(e, SimEvent::Liftoff)));
+        assert!(!s.fs.on_ground && s.cat.is_none());
+        assert!(s.geo().h > fleet::DECK_H + 10.0, "climbing: {:.1} m", s.geo().h);
+    }
+
+    /// Rolling down the angled deck from short of the wires, as if just touched down.
+    fn landing_roll(hook: bool) -> bevy::ecs::world::World {
+        let c = FLEET.carrier();
+        let start = (0..400).map(|i| bevy::math::DVec2::new(4.0, -160.0) + bevy::math::DVec2::new(-(9f64.to_radians().sin()), 9f64.to_radians().cos()) * i as f64 * 0.1)
+            .find(|p| fleet::landing_frame(*p).0 >= 35.0)
+            .unwrap();
+        let mut sim = on_deck(start, c.landing_heading());
+        sim.fs.speed = 68.0;
+        (sim.rollout, sim.took_off) = (true, true);
+        (sim.fs.hook, sim.fs.hook_pos) = (hook, if hook { 1.0 } else { 0.0 });
+        sim.fs.throttle = 0.9;
+        world(sim, 0.0)
+    }
+
+    #[test]
+    fn the_hook_catches_a_wire_and_stops_the_jet_on_the_deck() {
+        let mut w = landing_roll(true);
+        let evs = run(&mut w, 6.0);
+        let s = w.resource::<Sim>();
+        assert!(!s.crashed, "{evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, SimEvent::Trap { wire: 1 })), "{evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, SimEvent::Landed { airport: None })));
+        assert!(s.fs.on_ground && s.fs.speed == 0.0 && s.surf.under == Under::Deck);
+    }
+
+    #[test]
+    fn without_the_hook_it_bolters_off_the_angle() {
+        let mut w = landing_roll(false);
+        let evs = run(&mut w, 5.0);
+        assert!(evs.iter().any(|e| matches!(e, SimEvent::Bolter)), "{evs:?}");
+        assert!(!evs.iter().any(|e| matches!(e, SimEvent::Trap { .. })));
+    }
+
+    #[test]
+    fn whole_aircraft_hits_the_island_but_not_the_open_deck() {
+        let c = FLEET.carrier();
+        let up = |x: f64, y: f64| {
+            let (lat, lon) = c.geo_of(bevy::math::DVec2::new(x, y));
+            let pos = geo::to_ecef(lat, lon, fleet::DECK_H + F18.gear_h);
+            let r = DQuat::from_mat3(&geo::ecef_to_local(lat, lon));
+            (pos, r.inverse() * DQuat::from_rotation_y(-c.hdg.to_radians()))
+        };
+        let set = AirportSet::default();
+        let (p, q) = up(fleet::CAT_X, fleet::CAT_Y);
+        assert_eq!(hit(&set, p, q), None);
+        // the centre clear of the island, a wingtip in it
+        let (p, q) = up(19.0, -10.0);
+        assert_eq!(hit(&set, p, q), Some("a ship"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The game layer, ported from src/game.js: the menu / flying / result-card flow, start positions at real
 //! airports, the tower (taxi clearances, take-off and landing clearances, taxi-in to a stand), the flight plan,
-//! landing scores and saved settings, plus every in-flight key that isn't a flight control.
+//! landing scores and saved settings, plus every in-flight key that isn't a flight control. One more start puts
+//! the jet on the catapult of the carrier in the Bay (fleet.rs).
 
 use std::collections::HashMap;
 
@@ -9,17 +10,23 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::aircraft::{self, Aircraft, Class, KT};
-use crate::airports::{AirportSet, Airports, Pave, PAVE_H};
+use crate::airports::{Airport, AirportSet, Airports, Pave, PAVE_H};
+use crate::craft::{HALF_LEN, HALF_SPAN};
+use crate::fleet::{self, FLEET};
 use crate::flight;
 use crate::geo;
 use crate::input::Controls;
 use crate::origin::Frame;
 use crate::plan::{self, Plan};
-use crate::sim::{surface, Sim, SimEvent, Surface, Under};
+use crate::sim::{surface, Cat, Sim, SimEvent, Surface, Under};
 use crate::taxi::{TaxiGraphs, TaxiRoute};
 use crate::tiles::TileCache;
 
 pub const CALLSIGN: &str = "Circuit 1";
+/// Who you talk to on the boat.
+const BOAT: &str = "Carrier";
+/// Room kept between a parked aircraft and the nearest building, metres.
+const STAND_CLEARANCE: f64 = 2.0;
 /// T on final: this far before the aiming point, on the glide slope, at the aircraft's approach speed.
 const FINAL_DIST: f64 = 8000.0;
 
@@ -35,15 +42,18 @@ pub enum StartKind {
     Parking,
     Runway,
     Approach,
+    /// On catapult 1 of the carrier in the Bay, whatever airport is selected.
+    Carrier,
 }
 
 impl StartKind {
-    pub const ALL: [StartKind; 3] = [StartKind::Parking, StartKind::Runway, StartKind::Approach];
+    pub const ALL: [StartKind; 4] = [StartKind::Parking, StartKind::Runway, StartKind::Approach, StartKind::Carrier];
     pub fn label(self) -> &'static str {
         match self {
             StartKind::Parking => "Parking",
             StartKind::Runway => "Runway",
             StartKind::Approach => "Approach",
+            StartKind::Carrier => "Carrier",
         }
     }
     pub fn key(self) -> &'static str {
@@ -51,6 +61,7 @@ impl StartKind {
             StartKind::Parking => "P",
             StartKind::Runway => "U",
             StartKind::Approach => "A",
+            StartKind::Carrier => "K",
         }
     }
 }
@@ -316,20 +327,30 @@ pub fn reset(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
     if start == StartKind::Parking && ap.stands.is_empty() {
         start = StartKind::Runway;
     }
+    let parking = if start == StartKind::Parking { parking_spot(ap, ctx, ai, goal) } else { None };
+    if start == StartKind::Parking && parking.is_none() {
+        start = StartKind::Runway; // no stand with room for the aircraft
+    }
     match start {
         StartKind::Parking => {
-            let g = ctx.graphs.get(&ctx.airports, ai);
-            // the stand nearest the middle of the field, facing the taxiway it joins
-            let (si, sn) = g.stand_near(ap, DVec2::ZERO).unwrap();
-            let p = ap.stands[si].pos;
-            let toward = g.route_to(p, goal.unwrap_or(sn)).and_then(|pts| pts.into_iter().find(|q| q.distance(p) > 3.0)).unwrap_or(p + DVec2::Y);
-            let d = toward - p;
-            let hdg = (d.x.atan2(d.y).to_degrees() + 360.0) % 360.0;
+            // the stand nearest the middle of the field with room for the whole aircraft, facing the way out
+            let (si, p, dir) = parking.unwrap();
+            let hdg = (dir.x.atan2(dir.y).to_degrees() + 360.0) % 360.0;
             let (lat, lon) = ap.geo_of(p);
             let surf = Surface { h: ground, under: Under::Pavement(Pave::Apron), airport: Some(ai), runway: None };
             *ctx.sim = Sim::parked(ac, lat, lon, ground, hdg, surf);
             game.stand = Some((ai, si));
             taxi_out(game, set, ctx, false);
+        }
+        StartKind::Carrier => {
+            let c = FLEET.carrier();
+            let (lat, lon) = c.geo_of(DVec2::new(fleet::CAT_X, fleet::CAT_Y));
+            let surf = Surface { h: fleet::DECK_H, under: Under::Deck, airport: None, runway: None };
+            let mut sim = Sim::parked(ac, lat, lon, fleet::DECK_H, c.hdg, surf);
+            sim.cat = Some(Cat { fired: false, hold: 0.0, left: fleet::CAT_STROKE });
+            *ctx.sim = sim;
+            game.atc = Atc::Cleared;
+            game.cleared = true;
         }
         StartKind::Runway => {
             let (lat, lon) = ap.geo_of(r.threshold(end) + r.dir(end) * 20.0);
@@ -366,6 +387,48 @@ pub fn reset(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
         p.active = 1;
         game.plan = Some(p);
     }
+}
+
+/// Where to park at the start: (stand, position, facing). Mapped stand points are often where the nose stops,
+/// right against the terminal or under a jet bridge, so the aircraft goes at the first point along its way out
+/// (towards the departure runway) where all of it clears the buildings. Stands are tried from the middle of the
+/// field outwards.
+fn parking_spot(ap: &Airport, ctx: &mut StartCtx, ai: usize, goal: Option<usize>) -> Option<(usize, DVec2, DVec2)> {
+    let g = ctx.graphs.get(&ctx.airports, ai);
+    let mut order: Vec<usize> = (0..ap.stands.len()).collect();
+    order.sort_by(|&a, &b| ap.stands[a].pos.length().total_cmp(&ap.stands[b].pos.length()));
+    order.into_iter().take(40).find_map(|si| {
+        let p = ap.stands[si].pos;
+        let (_, sn) = g.stand_near(ap, p)?;
+        let route = g.route_to(p, goal.unwrap_or(sn)).filter(|r| r.len() >= 2).unwrap_or_else(|| vec![p, p + DVec2::Y]);
+        clear_spot(ap, &route).map(|(q, dir)| (si, q, dir))
+    })
+}
+
+/// The first point along `route`, within a hundred metres or so, where the aircraft fits facing along it.
+fn clear_spot(ap: &Airport, route: &[DVec2]) -> Option<(DVec2, DVec2)> {
+    let (hl, hs) = (HALF_LEN + STAND_CLEARANCE, HALF_SPAN + STAND_CLEARANCE);
+    let mut walked = 0.0;
+    for w in route.windows(2) {
+        let len = w[0].distance(w[1]);
+        if len < 0.5 {
+            continue;
+        }
+        let dir = (w[1] - w[0]) / len;
+        let mut t = 0.0;
+        while t < len {
+            let p = w[0] + dir * t;
+            if ap.footprint_clear(p, dir, hl, hs) {
+                return Some((p, dir));
+            }
+            t += 2.0;
+            walked += 2.0;
+            if walked > 120.0 {
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// A plan from the current site to the chosen destination (or back), with a departure fix while on the ground.
@@ -530,6 +593,20 @@ fn landing_score(game: &mut Game, set: &AirportSet) -> String {
 
 /// Slowed down after landing: report, then taxi in to a stand.
 fn landed(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx, airport: Option<usize>) {
+    if airport.is_none() && ctx.sim.surf.under == Under::Deck {
+        game.landings += 1;
+        game.td = None;
+        game.atc = Atc::None;
+        let text = match ctx.sim.wire.take() {
+            Some(3) => "Caught the 3 wire: an OK pass. Press R to go back to the catapult.".to_string(),
+            Some(w @ (2 | 4)) => format!("Caught the {w} wire: a fair pass. The 3 wire is the target."),
+            Some(w) => format!("Caught the {w} wire: low in close. Fly the glide path all the way to the deck."),
+            None => "Stopped on the deck without a wire. Lower the hook with H before you land.".to_string(),
+        };
+        game.report = Some(("Trap".into(), text));
+        game.report_t = 9.0;
+        return;
+    }
     let text = landing_score(game, set);
     game.landings += 1;
     game.td = None;
@@ -583,6 +660,10 @@ pub fn start_flight(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
     let site = game.site;
     let name = game.dep.map(|d| set.list[d.airport].runways[d.runway].ends[d.end].ident.clone()).unwrap_or_default();
     let ty = ctx.sim.fs.ac.radio;
+    if ctx.sim.cat.is_some() {
+        game.radio(BOAT, format!("{CALLSIGN}, {ty}, you're hooked up on cat one. Run it up to full power and she fires."), t);
+        return;
+    }
     match game.atc {
         Atc::TaxiOut => game.radio(ground(set, site), format!("{CALLSIGN}, {ty}, taxi to runway {name} via the green lights, hold short."), t),
         Atc::Cleared => game.radio(tower(set, site), format!("{CALLSIGN}, {ty}, runway {name}, cleared for takeoff."), t),
@@ -633,7 +714,7 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, mut game: ResMut<Game>, mut ctx: StartC
                 game.sel = step(-1);
                 changed = true;
             }
-            for (k, s) in [(KeyP, StartKind::Parking), (KeyU, StartKind::Runway), (KeyA, StartKind::Approach)] {
+            for (k, s) in [(KeyP, StartKind::Parking), (KeyU, StartKind::Runway), (KeyA, StartKind::Approach), (KeyK, StartKind::Carrier)] {
                 if keys.just_pressed(k) && game.start != s {
                     game.start = s;
                     changed = true;
@@ -751,6 +832,21 @@ fn events(mut game: ResMut<Game>, mut ctx: StartCtx) {
                 game.td = None;
                 ctx.route.set(None);
             }
+            SimEvent::Launch => {
+                let t = ctx.sim.time;
+                game.radio(BOAT, format!("{CALLSIGN}, good shot."), t);
+            }
+            SimEvent::Trap { wire } => {
+                game.td = None;
+                game.notice(format!("Trap: {wire} wire."));
+            }
+            SimEvent::Bolter => {
+                game.atc = Atc::Airborne;
+                game.td = None;
+                let t = ctx.sim.time;
+                game.radio(BOAT, format!("{CALLSIGN}, bolter, bolter. Climb out and come around again, hook down."), t);
+            }
+            SimEvent::Blocked => game.notice("Something's in the way. Turn away with Z / X and a little power."),
             SimEvent::TookOff => {
                 let g = ctx.sim.geo();
                 if let Some((i, d)) = set.nearest(g.lat, g.lon)
@@ -844,6 +940,15 @@ pub fn hud_mode(sim: &Sim, game: &Game) -> &'static str {
 pub fn task_text(game: &Game, set: &AirportSet, sim: &Sim) -> String {
     if sim.crashed {
         return String::new();
+    }
+    if let Some(cat) = sim.cat {
+        return if cat.fired { "Catapult firing. Hands off; climb away once off the bow.".into() } else { "On catapult 1. Full throttle (hold E or Shift) and keep it there to launch.".into() };
+    }
+    if sim.trap {
+        return "The wire has you. Throttle to idle.".into();
+    }
+    if sim.fs.on_ground && sim.surf.under == Under::Deck && !sim.rollout {
+        return "On the deck. Press R to go back to the catapult.".into();
     }
     let dep_name = game.dep.map(|d| set.list[d.airport].runways[d.runway].ends[d.end].ident.clone()).unwrap_or_default();
     if sim.fs.on_ground && !sim.rollout {

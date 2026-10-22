@@ -10,6 +10,7 @@ mod camera;
 mod canvas;
 mod craft;
 mod efb;
+mod fleet;
 mod flight;
 mod game;
 mod geo;
@@ -55,6 +56,7 @@ fn main() {
         ))
         .add_plugins((
             airports::AirportsPlugin,
+            fleet::FleetPlugin,
             taxi::TaxiPlugin,
             jet::JetPlugin,
             hud::HudPlugin,

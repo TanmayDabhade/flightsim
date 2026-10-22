@@ -1,5 +1,6 @@
 //! Chase camera, ported from game.js: a fixed following distance behind the eased flight path with a level
 //! horizon. Drag with the left mouse button to orbit freely, scroll to zoom, C to snap back behind the jet.
+//! The camera never goes inside a building or a ship: it slides in along its line to the jet until clear.
 
 use bevy::anti_alias::smaa::Smaa;
 use bevy::camera::{Exposure, RenderTarget};
@@ -14,15 +15,19 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureFormat};
 use bevy::window::PrimaryWindow;
 
+use crate::airports::{AirportSet, Airports};
 use crate::craft::{Player, Pose};
 use crate::geo;
 use crate::origin::{Focus, Frame, RenderOrigin};
-use crate::sim::Sim;
+use crate::sim::{self, Sim};
 use crate::tiles::TileCache;
 use crate::ui::PointerOverUi;
 
 const FOV_DEG: f32 = 60.0;
 const CHASE_DIST: f64 = 22.0;
+/// Step along the line from the jet to the camera when looking for walls, and how far the camera stays off one.
+const CLEAR_STEP: f64 = 0.75;
+const CLEAR_GAP: f64 = 0.8;
 /// The 3-D view renders into an offscreen image at this fraction of the window's physical pixels (a Retina
 /// window is 4x the pixels of its logical size), then is stretched to the window. The fraction adapts to the
 /// frame rate between the two limits, like the JS version's pixel-ratio governor.
@@ -161,6 +166,7 @@ fn follow(
     player: Option<Single<&Pose, With<Player>>>,
     sim: Res<Sim>,
     cache: Res<TileCache>,
+    airports: Res<Airports>,
     time: Res<Time>,
     mut chase: ResMut<Chase>,
     mut view: ResMut<CameraView>,
@@ -208,15 +214,37 @@ fn follow(
         chase.off = DVec3::new(a.sin() * c.cos(), -c.sin(), a.cos() * c.cos()) * chase.dist + DVec3::new(0.0, 4.2, 0.0);
         chase.off
     };
-    let mut cam = pose.pos + to_ecef * off;
+    let target = pose.pos + to_ecef * DVec3::new(0.0, 1.2, 0.0);
+    let mut cam = clear_line(&airports.0, target, pose.pos + to_ecef * off);
     let cg = geo::from_ecef(cam);
-    let floor = cache.ground_height(cg.lat, cg.lon).unwrap_or(0.0).max(0.0) + 1.8;
+    // stay above whatever is underneath: terrain, pavement or the carrier's deck
+    let floor = sim::surface(&cache, &airports.0, cg.lat, cg.lon).h.max(0.0) + 1.8;
     if cg.h < floor {
         cam = geo::to_ecef(cg.lat, cg.lon, floor);
     }
     view.ecef = cam;
-    view.target = pose.pos + to_ecef * DVec3::new(0.0, 1.2, 0.0);
+    view.target = target;
     view.up = to_ecef * DVec3::Y;
+}
+
+/// The point on the line from `from` (by the jet) to `to` (where the camera would like to be) closest to `to`
+/// with nothing solid in between, kept `CLEAR_GAP` short of whatever is in the way.
+fn clear_line(airports: &AirportSet, from: DVec3, to: DVec3) -> DVec3 {
+    let len = from.distance(to);
+    if len < 1e-6 {
+        return to;
+    }
+    let dir = (to - from) / len;
+    let mut d = CLEAR_STEP;
+    while d < len + CLEAR_STEP {
+        let p = from + dir * d.min(len);
+        let g = geo::from_ecef(p);
+        if sim::solid(airports, g.lat, g.lon, g.h) {
+            return from + dir * (d - CLEAR_GAP).max(0.0);
+        }
+        d += CLEAR_STEP;
+    }
+    to
 }
 
 /// Size the offscreen view to the window times the current scale; nudge the scale down when frames are slow

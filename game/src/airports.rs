@@ -2,6 +2,8 @@
 //! `tiles/airports.json` by tools/airports/airports.py. This module loads them, flattens the terrain under and
 //! around the pavement (tile meshes and ground queries both go through `AirportSet::flatten`), answers "what
 //! pavement is under this point", and builds the 3-D meshes: asphalt, concrete, paint and extruded buildings.
+//! The pavement looks used: generated textures add grain, cracks, patches, stains and slab joints, runways carry
+//! rubber from touchdowns and taxiways a worn track down the middle, and the paint is scuffed.
 //!
 //! Each airport works in its own flat metric frame around its reference point (x east, y north, metres).
 //! Meshes are converted back through latitude/longitude onto the ellipsoid, so long runways follow the curve.
@@ -12,7 +14,7 @@ use std::sync::Arc;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::VisibilityRange;
 use bevy::light::NotShadowCaster;
-use bevy::math::{DVec2, DVec3};
+use bevy::math::{Affine2, DVec2, DVec3};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use serde::Deserialize;
@@ -37,6 +39,17 @@ const REACH: f64 = PAD + CUT_BLEND;
 const CELL: f64 = 64.0;
 /// Long edges are split so flat pieces follow the Earth's curve (a 3.6 km chord sags 25 cm).
 const MAX_PIECE: f64 = 100.0;
+/// The width tools/airports/airports.py writes for a taxiway OpenStreetMap gives none for (nearly all of them).
+/// That's a wide-body taxiway, wider than the runway at a small field, so untagged taxiways are sized from the
+/// airport's widest runway instead: taxiways are about half the runway width in the FAA's design groups.
+const UNTAGGED_TAXIWAY_W: f64 = 23.0;
+const TAXIWAY_PER_RUNWAY_W: f64 = 0.5;
+const MIN_TAXIWAY_W: f64 = 7.5;
+/// Repeat lengths (metres) of the wear textures.
+const ASPHALT_TILE: f32 = 48.0;
+const CONCRETE_TILE: f32 = 40.0;
+const RUNWAY_TILE: f32 = 64.0;
+const PAINT_TILE: f32 = 6.0;
 
 /* ---------- file format ---------- */
 
@@ -333,10 +346,12 @@ impl Airport {
             })
             .filter(|r| r.length > 100.0)
             .collect();
+        let widest = runways.iter().map(|r| r.width).fold(0.0, f64::max);
+        let taxi_w = (widest * TAXIWAY_PER_RUNWAY_W).clamp(MIN_TAXIWAY_W, UNTAGGED_TAXIWAY_W);
         let taxiways: Vec<Taxiway> = j
             .taxiways
             .iter()
-            .map(|t| Taxiway { width: t.width, pts: ring(&t.pts) })
+            .map(|t| Taxiway { width: if (t.width - UNTAGGED_TAXIWAY_W).abs() < 0.05 { taxi_w } else { t.width }, pts: ring(&t.pts) })
             .filter(|t| t.pts.len() >= 2)
             .collect();
         let valid = |p: &Poly| p.ring.len() >= 3 && !p.tris.is_empty() && p.tris.iter().all(|&i| (i as usize) < p.ring.len());
@@ -491,6 +506,25 @@ impl Airport {
             .reduce(f64::max)
     }
 
+    /// Whether an aircraft-sized rectangle (centre `c`, nose along the unit vector `fwd`) sits on pavement and
+    /// clear of every building. Sampled every metre and a half or so.
+    pub fn footprint_clear(&self, c: DVec2, fwd: DVec2, half_len: f64, half_span: f64) -> bool {
+        if self.probe(c).1.is_none() {
+            return false;
+        }
+        let right = DVec2::new(fwd.y, -fwd.x);
+        let (nl, ns) = ((half_len / 1.5).ceil().max(1.0) as i32, (half_span / 1.5).ceil().max(1.0) as i32);
+        for i in -nl..=nl {
+            for j in -ns..=ns {
+                let p = c + fwd * (half_len * i as f64 / nl as f64) + right * (half_span * j as f64 / ns as f64);
+                if self.building_top(p).is_some() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// The runway containing a point: (runway index).
     pub fn runway_at(&self, p: DVec2) -> Option<usize> {
         self.runways.iter().position(|r| r.contains(p))
@@ -599,6 +633,8 @@ struct Buf {
     pos: Vec<[f32; 3]>,
     nrm: Vec<[f32; 3]>,
     col: Vec<[f32; 4]>,
+    /// Texture coordinates in metres (the material scales them to its texture's repeat length).
+    uv: Vec<[f32; 2]>,
     idx: Vec<u32>,
 }
 
@@ -624,11 +660,46 @@ impl Put<'_> {
         geo::enu(lat, lon).2
     }
 
+    /// A vertex textured in the airport frame (metres east and north).
     fn vert(&self, b: &mut Buf, p: DVec2, h: f64, n: DVec3, c: [f32; 4]) -> u32 {
+        self.vert_uv(b, p, h, n, c, p)
+    }
+
+    fn vert_uv(&self, b: &mut Buf, p: DVec2, h: f64, n: DVec3, c: [f32; 4], uv: DVec2) -> u32 {
         b.pos.push((self.ap.ecef(p, self.ap.elev + h) - self.center).as_vec3().to_array());
         b.nrm.push(n.as_vec3().to_array());
         b.col.push(c);
+        b.uv.push(uv.as_vec2().to_array());
         b.pos.len() as u32 - 1
+    }
+
+    /// A taxiway band: like `band`, but shaded across its width from sun-bleached edges to the dark track down
+    /// the middle that nose wheels and dripping oil leave.
+    fn worn_band(&self, b: &mut Buf, a: DVec2, z: DVec2, hw: f64, h: f64, c: [f32; 4]) {
+        let len = a.distance(z);
+        if len < 1e-3 {
+            return;
+        }
+        let d = (z - a) / len;
+        let right = DVec2::new(d.y, -d.x);
+        let cols = [(-hw, 1.07), (-0.55 * hw, 1.0), (0.0, 0.8), (0.55 * hw, 1.0), (hw, 1.07)];
+        let n = (len / MAX_PIECE).ceil().max(1.0) as usize;
+        let base = b.pos.len() as u32;
+        for k in 0..=n {
+            let s = len * k as f64 / n as f64;
+            for &(t, k_shade) in &cols {
+                let p = a + d * s + right * t;
+                self.vert(b, p, h, self.up(p), shade(c, k_shade));
+            }
+        }
+        let w = cols.len() as u32;
+        for k in 0..n as u32 {
+            for j in 0..w - 1 {
+                let i = base + k * w + j;
+                // s grows along `d` and t to its right: i -> i+1 -> next row runs counter-clockwise from above
+                b.idx.extend_from_slice(&[i, i + 1, i + w + 1, i, i + w + 1, i + w]);
+            }
+        }
     }
 
     /// A flat quad at height `h`, any winding (it's made counter-clockwise from above).
@@ -656,14 +727,15 @@ impl Put<'_> {
         }
     }
 
+    /// A round joint between taxiway pieces, shaded like `worn_band`: dark in the middle, light at the rim.
     fn disc(&self, b: &mut Buf, p: DVec2, r: f64, h: f64, c: [f32; 4]) {
         let n = self.up(p);
-        let mid = self.vert(b, p, h, n, c);
+        let mid = self.vert(b, p, h, n, shade(c, 0.8));
         let k = 10;
         let first = b.pos.len() as u32;
         for i in 0..k {
             let a = std::f64::consts::TAU * i as f64 / k as f64;
-            self.vert(b, p + DVec2::new(a.cos(), a.sin()) * r, h, n, c);
+            self.vert(b, p + DVec2::new(a.cos(), a.sin()) * r, h, n, shade(c, 1.07));
         }
         for i in 0..k {
             b.idx.extend_from_slice(&[mid, first + i, first + (i + 1) % k]);
@@ -762,6 +834,7 @@ fn rect(put: &Put, b: &mut Buf, f: &Frame, s0: f64, s1: f64, t0: f64, t1: f64, h
 
 struct Meshes {
     asphalt: Buf,
+    runway: Buf,
     concrete: Buf,
     white: Buf,
     yellow: Buf,
@@ -772,7 +845,15 @@ struct Meshes {
 fn build(ap: &Airport) -> Meshes {
     let center = ap.ecef(DVec2::ZERO, ap.elev);
     let put = Put { ap, center };
-    let mut m = Meshes { asphalt: Buf::default(), concrete: Buf::default(), white: Buf::default(), yellow: Buf::default(), buildings: Buf::default(), center };
+    let mut m = Meshes {
+        asphalt: Buf::default(),
+        runway: Buf::default(),
+        concrete: Buf::default(),
+        white: Buf::default(),
+        yellow: Buf::default(),
+        buildings: Buf::default(),
+        center,
+    };
     let asphalt = rgb(0.23, 0.23, 0.24);
     let taxi = rgb(0.27, 0.27, 0.27);
     let white = rgb(0.86, 0.86, 0.84);
@@ -784,8 +865,8 @@ fn build(ap: &Airport) -> Meshes {
     for t in &ap.taxiways {
         let hw = t.width * 0.5;
         for w in t.pts.windows(2) {
-            put.band(&mut m.asphalt, w[0], w[1], hw, TAXIWAY_H, taxi);
-            put.band(&mut m.yellow, w[0], w[1], 0.3, TAXIWAY_H + PAINT_UP - 0.01, yellow);
+            put.worn_band(&mut m.asphalt, w[0], w[1], hw, TAXIWAY_H, taxi);
+            put.band(&mut m.yellow, w[0], w[1], 0.2, TAXIWAY_H + PAINT_UP - 0.01, yellow);
         }
         for p in &t.pts {
             put.disc(&mut m.asphalt, *p, hw, TAXIWAY_H, taxi);
@@ -795,20 +876,28 @@ fn build(ap: &Airport) -> Meshes {
     for r in &ap.runways {
         let hw = r.width * 0.5;
         let f = Frame { o: r.ends[0].pos, dir: r.dir(0), right: DVec2::new(r.dir(0).y, -r.dir(0).x) };
-        // surface as a grid: rubber from touchdowns darkens the middle of each end's touchdown zone
+        // surface as a grid: rubber from touchdowns darkens the middle of each end's touchdown zone, every
+        // roll-out leaves a fainter track down the centre, and resurfacing left the odd strip a shade different.
+        // It's textured in the runway's own frame so the rubber streaks in the texture run along it.
         let rubber = |s: f64| {
             let near = |x: f64| smoothstep(60.0, 250.0, x) * (1.0 - smoothstep(600.0, 1100.0, x));
             near(s - r.ends[0].disp).max(near(r.length - s - r.ends[1].disp))
         };
         let ts = [-hw, -0.35 * hw, 0.0, 0.35 * hw, hw];
         let n = (r.length / MAX_PIECE).ceil().max(1.0) as usize;
-        let base = m.asphalt.pos.len() as u32;
+        let base = m.runway.pos.len() as u32;
         for k in 0..=n {
             let s = r.length * k as f64 / n as f64;
+            let strip = 0.97 + 0.06 * (((k as u32 ^ 0x5bd1).wrapping_mul(2_654_435_761) >> 24) as f32 / 255.0);
             for (j, &t) in ts.iter().enumerate() {
+                let track = match j {
+                    2 => 0.1,
+                    1 | 3 => 0.05,
+                    _ => -0.04, // the edges see little traffic and bleach in the sun
+                };
                 let dark = if (1..=3).contains(&j) { rubber(s) as f32 * if j == 2 { 0.45 } else { 0.3 } } else { 0.0 };
                 let p = f.at(s, t);
-                put.vert(&mut m.asphalt, p, RUNWAY_H, put.up(p), shade(asphalt, 1.0 - dark));
+                put.vert_uv(&mut m.runway, p, RUNWAY_H, put.up(p), shade(asphalt, strip * (1.0 - dark - track)), DVec2::new(t, s));
             }
         }
         let cols = ts.len() as u32;
@@ -817,7 +906,7 @@ fn build(ap: &Airport) -> Meshes {
                 let a = base + k * cols + j;
                 let (b2, c, d) = (a + cols, a + 1, a + cols + 1);
                 // s grows along `dir` and t to its right, so a -> c -> d -> b2 runs counter-clockwise from above
-                m.asphalt.idx.extend_from_slice(&[a, c, d, a, d, b2]);
+                m.runway.idx.extend_from_slice(&[a, c, d, a, d, b2]);
             }
         }
 
@@ -904,9 +993,219 @@ impl Buf {
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.pos);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.nrm);
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.col);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uv);
         mesh.insert_indices(Indices::U32(self.idx));
         mesh
     }
+}
+
+/* ---------- wear textures ---------- */
+
+/// A square, seamlessly repeating greyscale texture in linear light, used to multiply the pavement's colour.
+struct Wear {
+    n: usize,
+    v: Vec<f32>,
+}
+
+fn hash(x: u32, y: u32, seed: u32) -> f32 {
+    let mut h = x.wrapping_mul(0x8da6_b343) ^ y.wrapping_mul(0xd816_3841) ^ seed.wrapping_mul(0xcb1a_b31f);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0x5bd1_e995);
+    h ^= h >> 15;
+    (h >> 8) as f32 / 16_777_216.0
+}
+
+/// A little random number generator for placing features.
+struct Rng(u32);
+
+impl Rng {
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.0 >> 8) as f32 / 16_777_216.0
+    }
+}
+
+impl Wear {
+    fn new(n: usize, v: f32) -> Self {
+        Self { n, v: vec![v; n * n] }
+    }
+
+    /// Smooth value noise that repeats every `cells` lattice cells across the texture (0..1).
+    fn noise(n: usize, cells: u32, seed: u32, x: usize, y: usize) -> f32 {
+        Self::noise2(n, cells, cells, seed, x, y)
+    }
+
+    /// Value noise with `cx` cells across and `cy` down (stretched features when they differ); still repeats.
+    fn noise2(n: usize, cx: u32, cy: u32, seed: u32, x: usize, y: usize) -> f32 {
+        let (fx, fy) = (x as f32 * cx as f32 / n as f32, y as f32 * cy as f32 / n as f32);
+        let (x0, y0) = (fx.floor() as u32, fy.floor() as u32);
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let (sx, sy) = (tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty));
+        let at = |i: u32, j: u32| hash(i % cx, j % cy, seed);
+        let top = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * sx;
+        let bot = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * sx;
+        top + (bot - top) * sy
+    }
+
+    /// Fractal noise: `octaves` layers from `cells` across, each twice as fine and half as strong (about 0..1).
+    fn fbm(n: usize, cells: u32, octaves: u32, seed: u32, x: usize, y: usize) -> f32 {
+        let (mut sum, mut amp, mut total) = (0.0, 1.0, 0.0);
+        for o in 0..octaves {
+            sum += Self::noise(n, cells << o, seed.wrapping_add(o * 977), x, y) * amp;
+            total += amp;
+            amp *= 0.5;
+        }
+        sum / total
+    }
+
+    /// Mottling at several scales plus a fine aggregate grain.
+    fn mottle(&mut self, cells: u32, amount: f32, grain: f32, seed: u32) {
+        let n = self.n;
+        for y in 0..n {
+            for x in 0..n {
+                let m = Self::fbm(n, cells, 5, seed, x, y) - 0.5;
+                let g = hash(x as u32, y as u32, seed ^ 0x9e37) - 0.5;
+                self.v[y * n + x] *= 1.0 + m * amount + g * grain;
+            }
+        }
+    }
+
+    /// Multiplies a soft round spot (wrapping round the edges) by up to `k` at its centre.
+    fn spot(&mut self, cx: f32, cy: f32, r: f32, k: f32) {
+        let n = self.n as i32;
+        let ri = r.ceil() as i32;
+        for dy in -ri..=ri {
+            for dx in -ri..=ri {
+                let d = ((dx * dx + dy * dy) as f32).sqrt() / r;
+                if d >= 1.0 {
+                    continue;
+                }
+                let x = (cx as i32 + dx).rem_euclid(n) as usize;
+                let y = (cy as i32 + dy).rem_euclid(n) as usize;
+                let w = 1.0 - d * d;
+                self.v[y * self.n + x] *= 1.0 + (k - 1.0) * w * w;
+            }
+        }
+    }
+
+    /// A hard-edged rectangle (wrapping) multiplied by `k`: a repair patch.
+    fn patch(&mut self, x0: usize, y0: usize, w: usize, h: usize, k: f32) {
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let i = (y % self.n) * self.n + x % self.n;
+                self.v[i] *= k;
+            }
+        }
+    }
+
+    /// A wandering crack, two pixels wide, darkened by `k`.
+    fn crack(&mut self, rng: &mut Rng, steps: usize, k: f32) {
+        let n = self.n as f32;
+        let (mut x, mut y) = (rng.next() * n, rng.next() * n);
+        let mut a = rng.next() * std::f32::consts::TAU;
+        for _ in 0..steps {
+            a += (rng.next() - 0.5) * 0.9;
+            x += a.cos();
+            y += a.sin();
+            for (ox, oy) in [(0, 0), (1, 0), (0, 1)] {
+                let i = ((y as i32 + oy).rem_euclid(self.n as i32) as usize) * self.n + (x as i32 + ox).rem_euclid(self.n as i32) as usize;
+                self.v[i] = self.v[i].min(k);
+            }
+        }
+    }
+
+    /// The texture as sRGB pixels, and its mean (linear) so the material can scale it back to an average of 1.
+    fn finish(self) -> (Vec<u8>, f32) {
+        let enc = |v: f32| {
+            let v = v.clamp(0.0, 1.0);
+            let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+            (s * 255.0).round() as u8
+        };
+        let mean = self.v.iter().map(|v| v.clamp(0.0, 1.0)).sum::<f32>() / self.v.len() as f32;
+        let mut px = Vec::with_capacity(self.v.len() * 4);
+        for v in &self.v {
+            let c = enc(*v);
+            px.extend_from_slice(&[c, c, c, 255]);
+        }
+        (px, mean.max(1e-3))
+    }
+}
+
+/// Asphalt: mottled, grainy, with sealed cracks, repair patches and oil stains.
+fn asphalt_wear(seed: u32) -> Wear {
+    let mut w = Wear::new(512, 0.86);
+    w.mottle(4, 0.22, 0.16, seed);
+    let mut rng = Rng(seed);
+    for _ in 0..5 {
+        let (x, y) = ((rng.next() * 512.0) as usize, (rng.next() * 512.0) as usize);
+        let (pw, ph) = (40 + (rng.next() * 110.0) as usize, 30 + (rng.next() * 90.0) as usize);
+        w.patch(x, y, pw, ph, if rng.next() < 0.5 { 0.9 } else { 1.06 });
+    }
+    for _ in 0..7 {
+        let steps = 120 + (rng.next() * 260.0) as usize;
+        w.crack(&mut rng, steps, 0.42);
+    }
+    for _ in 0..14 {
+        let r = 4.0 + rng.next() * 16.0;
+        w.spot(rng.next() * 512.0, rng.next() * 512.0, r, 0.6 + rng.next() * 0.25);
+    }
+    w
+}
+
+/// Concrete: 5 m slabs (64 px of a 40 m repeat), each a slightly different shade, with dark joints, a few
+/// cracked slabs, and drips of oil and hydraulic fluid where aircraft stand.
+fn concrete_wear(seed: u32) -> Wear {
+    let n = 512;
+    let mut w = Wear::new(n, 0.9);
+    for y in 0..n {
+        for x in 0..n {
+            let slab = hash((x / 64) as u32, (y / 64) as u32, seed);
+            let joint = x % 64 < 2 || y % 64 < 2;
+            w.v[y * n + x] *= (0.94 + 0.1 * slab) * if joint { 0.62 } else { 1.0 };
+        }
+    }
+    w.mottle(8, 0.14, 0.1, seed ^ 0x51ed);
+    let mut rng = Rng(seed);
+    for _ in 0..5 {
+        let steps = 40 + (rng.next() * 60.0) as usize;
+        w.crack(&mut rng, steps, 0.5);
+    }
+    for _ in 0..22 {
+        let r = 3.0 + rng.next() * 12.0;
+        w.spot(rng.next() * n as f32, rng.next() * n as f32, r, 0.5 + rng.next() * 0.35);
+    }
+    w
+}
+
+/// Runway asphalt: like the taxiways', plus rubber streaks running along the runway (texture y).
+fn runway_wear(seed: u32) -> Wear {
+    let mut w = asphalt_wear(seed);
+    let n = w.n;
+    for y in 0..n {
+        for x in 0..n {
+            // thin streaks: fine across (x), long along (y)
+            let across = Wear::noise2(n, 96, 3, seed ^ 0x77, x, y);
+            let along = Wear::fbm(n, 2, 3, seed ^ 0x1234, x, y);
+            let streak = ((across - 0.55) * 4.0).clamp(0.0, 1.0) * along;
+            w.v[y * n + x] *= 1.0 - 0.28 * streak;
+        }
+    }
+    w
+}
+
+/// Paint: mostly solid, scuffed through to the surface underneath in places, with grain.
+fn paint_wear(seed: u32) -> Wear {
+    let n = 256;
+    let mut w = Wear::new(n, 1.0);
+    for y in 0..n {
+        for x in 0..n {
+            let m = Wear::fbm(n, 6, 4, seed, x, y);
+            let worn = ((m - 0.6) * 6.0).clamp(0.0, 1.0);
+            let g = hash(x as u32, y as u32, seed ^ 0xabc) - 0.5;
+            w.v[y * n + x] = (1.0 - 0.55 * worn) * (0.95 + g * 0.1);
+        }
+    }
+    w
 }
 
 /* ---------- plugin ---------- */
@@ -919,7 +1218,13 @@ impl Plugin for AirportsPlugin {
     }
 }
 
-fn spawn(mut commands: Commands, airports: Res<Airports>, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>) {
+fn spawn(
+    mut commands: Commands,
+    airports: Res<Airports>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
     let surface = |rough: f32| StandardMaterial {
         base_color: Color::WHITE,
         perceptual_roughness: rough,
@@ -927,8 +1232,22 @@ fn spawn(mut commands: Commands, airports: Res<Airports>, mut meshes: ResMut<Ass
         cull_mode: None,
         ..default()
     };
-    let pave = mats.add(surface(0.93));
-    let paint = mats.add(surface(0.6));
+    // a worn texture repeating every `tile` metres, its colour scaled so it averages out to the vertex colours
+    let mut worn = |wear: Wear, tile: f32, rough: f32| {
+        let n = wear.n as u32;
+        let (px, mean) = wear.finish();
+        let tex = images.add(crate::terrain::color_image(px, n, n, true));
+        mats.add(StandardMaterial {
+            base_color: Color::linear_rgb(1.0 / mean, 1.0 / mean, 1.0 / mean),
+            base_color_texture: Some(tex),
+            uv_transform: Affine2::from_scale(Vec2::splat(1.0 / tile)),
+            ..surface(rough)
+        })
+    };
+    let asphalt = worn(asphalt_wear(0x7a1e), ASPHALT_TILE, 0.93);
+    let runway = worn(runway_wear(0x2b3c), RUNWAY_TILE, 0.93);
+    let concrete = worn(concrete_wear(0x51ab), CONCRETE_TILE, 0.9);
+    let paint = worn(paint_wear(0x0c4d), PAINT_TILE, 0.6);
     let walls = mats.add(StandardMaterial { double_sided: true, ..surface(0.75) });
     for ap in &airports.0.list {
         let m = build(ap);
@@ -949,8 +1268,9 @@ fn spawn(mut commands: Commands, airports: Res<Airports>, mut meshes: ResMut<Ass
                 e.insert(NotShadowCaster);
             }
         };
-        put(m.concrete, &pave, 90_000.0, false);
-        put(m.asphalt, &pave, 90_000.0, false);
+        put(m.concrete, &concrete, 90_000.0, false);
+        put(m.asphalt, &asphalt, 90_000.0, false);
+        put(m.runway, &runway, 90_000.0, false);
         put(m.white, &paint, 12_000.0, false);
         put(m.yellow, &paint, 4_000.0, false);
         put(m.buildings, &walls, 50_000.0, true);
@@ -1023,24 +1343,73 @@ mod tests {
     fn meshes_are_well_formed() {
         let s = set();
         let m = build(&s.list[0]);
-        for b in [&m.asphalt, &m.concrete, &m.white, &m.yellow, &m.buildings] {
+        for b in [&m.asphalt, &m.runway, &m.concrete, &m.white, &m.yellow, &m.buildings] {
             assert!(!b.idx.is_empty());
             assert_eq!(b.pos.len(), b.nrm.len());
             assert_eq!(b.pos.len(), b.col.len());
+            assert_eq!(b.pos.len(), b.uv.len());
             assert!(b.idx.iter().all(|&i| (i as usize) < b.pos.len()));
             assert!(b.pos.iter().all(|p| p.iter().all(|v| v.is_finite() && v.abs() < 5000.0)));
         }
         // flat pieces face up: their normals point away from the Earth's centre like the centre's own up
         let up = geo::enu(37.6, -122.3).2.as_vec3();
-        assert!(m.asphalt.nrm.iter().all(|n| Vec3::from(*n).dot(up) > 0.999));
-        // and wind counter-clockwise seen from above, so they're front faces
-        let a = &m.asphalt;
-        for t in a.idx.chunks(3) {
-            let [p0, p1, p2] = [t[0], t[1], t[2]].map(|i| Vec3::from(a.pos[i as usize]));
-            let n = (p1 - p0).cross(p2 - p0);
-            if n.length() > 1e-3 {
-                assert!(n.dot(up) > 0.0);
+        for a in [&m.asphalt, &m.runway] {
+            assert!(a.nrm.iter().all(|n| Vec3::from(*n).dot(up) > 0.999));
+            // and wind counter-clockwise seen from above, so they're front faces
+            for t in a.idx.chunks(3) {
+                let [p0, p1, p2] = [t[0], t[1], t[2]].map(|i| Vec3::from(a.pos[i as usize]));
+                let n = (p1 - p0).cross(p2 - p0);
+                if n.length() > 1e-3 {
+                    assert!(n.dot(up) > 0.0);
+                }
             }
+        }
+    }
+
+    #[test]
+    fn untagged_taxiways_follow_the_runway_width() {
+        let json = |runway_w: f64, taxi_w: f64| {
+            format!(
+                r#"{{"format":1,"airports":[{{"ident":"KTST","name":"T","lat":37.6,"lon":-122.3,"elev":5.0,
+                "runways":[{{"width":{runway_w},"ends":[{{"ident":"09","lat":37.6,"lon":-122.31}},{{"ident":"27","lat":37.6,"lon":-122.29}}]}}],
+                "taxiways":[{{"width":{taxi_w},"pts":[[-122.305,37.601],[-122.295,37.601]]}}]}}]}}"#
+            )
+        };
+        let w = |runway_w: f64, taxi_w: f64| AirportSet::parse(json(runway_w, taxi_w).as_bytes()).unwrap().list[0].taxiways[0].width;
+        assert_eq!(w(61.0, UNTAGGED_TAXIWAY_W), 23.0, "an airline field keeps wide-body taxiways");
+        assert_eq!(w(30.0, UNTAGGED_TAXIWAY_W), 15.0);
+        assert_eq!(w(15.0, UNTAGGED_TAXIWAY_W), MIN_TAXIWAY_W, "a small field gets narrow ones");
+        assert_eq!(w(15.0, 12.0), 12.0, "a mapped width is kept");
+    }
+
+    #[test]
+    fn parking_footprint_avoids_buildings() {
+        let s = set();
+        let ap = &s.list[0];
+        // the apron is between 37.602 and 37.603, the terminal just north of it from 37.6035
+        let apron = ap.local(37.6025, -122.300);
+        assert!(ap.footprint_clear(apron, DVec2::X, 9.0, 6.4));
+        // a long aircraft facing north from the apron's edge reaches into the terminal (55 m away)
+        let edge = ap.local(37.60295, -122.300);
+        assert!(ap.footprint_clear(edge, DVec2::Y, 40.0, 6.4));
+        assert!(!ap.footprint_clear(edge, DVec2::Y, 70.0, 6.4), "nose in the terminal");
+        assert!(!ap.footprint_clear(ap.local(37.62, -122.30), DVec2::Y, 9.0, 6.4), "off the pavement");
+    }
+
+    #[test]
+    fn wear_textures_tile_and_average_near_their_base() {
+        for (w, lo, hi) in [(asphalt_wear(1), 0.6, 0.95), (concrete_wear(2), 0.6, 0.95), (runway_wear(3), 0.55, 0.95), (paint_wear(4), 0.7, 1.0)] {
+            let n = w.n;
+            assert!(w.v.iter().all(|v| v.is_finite()));
+            let (px, mean) = w.finish();
+            assert_eq!(px.len(), n * n * 4);
+            assert!(mean > lo && mean < hi, "{mean}");
+        }
+        // the noise wraps: the column past the right edge matches the left edge
+        let n = 64;
+        for y in 0..n {
+            assert!((Wear::noise(n, 4, 7, 0, y) - Wear::noise(n, 4, 7, n, y)).abs() < 1e-6);
+            assert!((Wear::noise2(n, 16, 3, 7, y, 0) - Wear::noise2(n, 16, 3, 7, y, n)).abs() < 1e-6);
         }
     }
 }
