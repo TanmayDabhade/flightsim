@@ -1,6 +1,7 @@
 //! The single-seat twin-tail carrier fighter, ported from src/jet.js: nose toward -Z, wheels touching y = -1.6.
 //! Control surfaces sit on hinge pivots; gear, hook, flames and lights animate. Any number can be spawned with
 //! `spawn_jet`: each follows its own `Pose` and `Anim` (craft.rs), and they share meshes and materials.
+//! The F-16 flies its own glTF model instead (viper.rs); the player's model follows the aircraft chosen.
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -8,9 +9,11 @@ use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 
 use crate::geom::{airfoil_surface, cone_z, hemisphere, loft, prism, section, station_at, tube, MeshBuf, Station};
+use crate::aircraft::{self, Aircraft};
 use crate::craft::{Anim, Player, Pose};
 use crate::origin::{Frame, RenderOrigin};
 use crate::sim::Sim;
+use crate::viper::{spawn_viper, ViperKit, ViperPlugin};
 
 /// Fuselage stations: z, half-width, top, bottom, centre y, superellipse exponent.
 const FUS: [[f32; 6]; 15] = [
@@ -31,15 +34,31 @@ const FUS: [[f32; 6]; 15] = [
     [8.1, 0.95, 0.46, 0.45, 0.0, 3.0],
 ];
 
+/// Every drawn aircraft's root, whichever model it wears: `place` moves it to its `Pose`.
 #[derive(Component)]
-struct JetRoot;
+pub(crate) struct JetRoot;
+
+/// Which model an aircraft's root wears.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Model {
+    /// The procedural twin-tail jet below; every type without a model of its own flies it.
+    Hornet,
+    /// The F-16C glTF (viper.rs).
+    Viper,
+}
+
+impl Model {
+    pub fn of(ac: &Aircraft) -> Self {
+        if std::ptr::eq(ac, &aircraft::F16) { Model::Viper } else { Model::Hornet }
+    }
+}
 
 /// The aircraft (its `JetRoot`) a moving part belongs to.
 #[derive(Component, Clone, Copy)]
-struct PartOf(Entity);
+pub(crate) struct PartOf(pub Entity);
 
 #[derive(Component, Clone, Copy)]
-enum Part {
+pub(crate) enum Part {
     Stab(f32),
     Aileron(f32),
     Flap,
@@ -56,15 +75,26 @@ struct Hinge(Quat);
 
 /// Each aircraft's own exhaust materials: their glow follows its throttle.
 #[derive(Component)]
-struct Glow {
-    burner: Handle<StandardMaterial>,
-    flame_outer: Handle<StandardMaterial>,
-    flame_core: Handle<StandardMaterial>,
+pub(crate) struct Glow {
+    pub burner: Handle<StandardMaterial>,
+    pub flame_outer: Handle<StandardMaterial>,
+    pub flame_core: Handle<StandardMaterial>,
     /// The thrust and afterburner the materials were last set for.
     shown: Option<(f32, f32)>,
 }
 
 impl Glow {
+    /// Fresh exhaust materials for one aircraft, dark until the first frame sets them.
+    pub(crate) fn new(mats: &mut Assets<StandardMaterial>) -> Self {
+        let burner = mats.add(StandardMaterial { base_color: hex(0x2a2522), perceptual_roughness: 0.5, metallic: 0.7, ..default() });
+        let mut glow = |c: LinearRgba| {
+            mats.add(StandardMaterial { base_color: c.into(), unlit: true, alpha_mode: AlphaMode::Add, double_sided: true, cull_mode: None, ..default() })
+        };
+        let flame_outer = glow(LinearRgba::new(4.0, 1.2, 0.3, 0.5));
+        let flame_core = glow(LinearRgba::new(1.6, 2.4, 4.0, 0.7));
+        Self { burner, flame_outer, flame_core, shown: None }
+    }
+
     /// Whether the materials need changing for this thrust and afterburner. Touching a material makes the
     /// renderer re-upload it, so only do it when the glow actually changes.
     fn stale(&mut self, th: f32, ab: f32) -> bool {
@@ -160,16 +190,67 @@ pub struct JetPlugin;
 
 impl Plugin for JetPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, spawn_player).add_systems(Update, (place, animate).in_set(Frame::Place));
+        app.add_plugins(ViperPlugin)
+            .add_systems(Startup, spawn_player)
+            .add_systems(Update, (redress_player, place, animate).chain().in_set(Frame::Place));
     }
 }
 
-fn spawn_player(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>, sim: Res<Sim>) {
+fn spawn_player(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    assets: Res<AssetServer>,
+    sim: Res<Sim>,
+) {
     let mut kit = JetKit::new(&mut mats);
+    let viper = ViperKit::new(&assets, &mut meshes);
     let (pos, q) = sim.pose(1.0);
-    let e = spawn_jet(&mut commands, &mut meshes, &mut mats, &mut kit, Pose { pos, q }, Anim::from_sim(&sim));
+    let e = spawn_model(&mut commands, &mut meshes, &mut mats, &mut kit, &viper, Model::of(sim.fs.ac), Pose { pos, q }, Anim::from_sim(&sim));
     commands.entity(e).insert(Player);
     commands.insert_resource(kit);
+    commands.insert_resource(viper);
+}
+
+/// One aircraft wearing `model`; returns its root.
+#[allow(clippy::too_many_arguments)]
+fn spawn_model(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    mats: &mut Assets<StandardMaterial>,
+    kit: &mut JetKit,
+    viper: &ViperKit,
+    model: Model,
+    pose: Pose,
+    anim: Anim,
+) -> Entity {
+    match model {
+        Model::Hornet => spawn_jet(commands, meshes, mats, kit, pose, anim),
+        Model::Viper => spawn_viper(commands, mats, viper, pose, anim),
+    }
+}
+
+/// When a flight starts in another type, the player's aircraft changes model: the old one goes and a new one
+/// takes its place (and its `Player` mark) where it was.
+#[allow(clippy::too_many_arguments)]
+fn redress_player(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut kit: ResMut<JetKit>,
+    viper: Res<ViperKit>,
+    sim: Res<Sim>,
+    player: Option<Single<(Entity, &Model, &Pose, &Anim), With<Player>>>,
+) {
+    let Some(player) = player else { return };
+    let (e, &model, &pose, &anim) = player.into_inner();
+    let want = Model::of(sim.fs.ac);
+    if model == want {
+        return;
+    }
+    commands.entity(e).despawn();
+    let e = spawn_model(&mut commands, &mut meshes, &mut mats, &mut kit, &viper, want, pose, anim);
+    commands.entity(e).insert(Player);
 }
 
 fn hex(c: u32) -> Color {
@@ -240,23 +321,10 @@ pub fn spawn_jet(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut 
         skin, skin_flat, dark, intake, metal, tyre, hub, strut_m, white, frame, pit, helmet, visor, suit, radome, yellow, glass,
         nav_red, nav_green, nav_white,
     } = kit.mats.clone();
-    let burner = mats.add(StandardMaterial { base_color: hex(0x2a2522), perceptual_roughness: 0.5, metallic: 0.7, ..default() });
-    let glow = |mats: &mut Assets<StandardMaterial>, c: LinearRgba| {
-        mats.add(StandardMaterial { base_color: c.into(), unlit: true, alpha_mode: AlphaMode::Add, double_sided: true, cull_mode: None, ..default() })
-    };
-    let flame_outer = glow(&mut *mats, LinearRgba::new(4.0, 1.2, 0.3, 0.5));
-    let flame_core = glow(&mut *mats, LinearRgba::new(1.6, 2.4, 4.0, 0.7));
+    let glow = Glow::new(mats);
+    let (burner, flame_outer, flame_core) = (glow.burner.clone(), glow.flame_outer.clone(), glow.flame_core.clone());
 
-    let root = commands
-        .spawn((
-            JetRoot,
-            pose,
-            anim,
-            Glow { burner: burner.clone(), flame_outer: flame_outer.clone(), flame_core: flame_core.clone(), shown: None },
-            Transform::default(),
-            Visibility::default(),
-        ))
-        .id();
+    let root = commands.spawn((JetRoot, Model::Hornet, pose, anim, glow, Transform::default(), Visibility::default())).id();
     let mut b = Builder { commands, meshes, shared: &mut kit.meshes, next: 0, root };
 
     /* fuselage, two-tone: darker grey on top */

@@ -1,0 +1,2 @@
+f16c.glb: F16C_Refined_LOD0.glb from the F-16C asset pack (an original model with representative USAF
+markings and embedded PBR textures; rig of 32 joints, gear/canopy/control/speedbrake clips).

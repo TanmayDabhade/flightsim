@@ -30,6 +30,7 @@ mod taxi;
 mod terrain;
 mod tiles;
 mod ui;
+mod viper;
 
 use bevy::prelude::*;
 

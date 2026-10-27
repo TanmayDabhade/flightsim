@@ -9,7 +9,7 @@ If Windows says "Windows protected your PC", click "More info", then "Run anyway
 The game isn't code-signed, so SmartScreen warns about it.
 
 Keep these next to circuit.exe:
-  assets\   sounds, fonts, shaders, textures (required)
+  assets\   sounds, fonts, shaders, textures, models (required)
   tiles\    terrain and imagery; without it you fly over a flat placeholder globe
 
 Settings and saves go to %APPDATA%\Circuit. On shared or library computers that folder
