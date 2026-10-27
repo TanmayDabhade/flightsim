@@ -15,6 +15,22 @@ pub struct Pose {
     pub q: DQuat,
 }
 
+/// Half the model's length and wingspan (jet.rs: nose at z -8.25, nozzles at +8.9, wingtip rails at x ±6.3).
+pub const HALF_LEN: f64 = 9.0;
+pub const HALF_SPAN: f64 = 6.4;
+
+/// Points on the model (body axes: x right, y up, nose toward -z) that must stay out of buildings and ships:
+/// nose, tail, wingtips, fin tips and the belly just above the wheels.
+pub const HULL: [DVec3; 7] = [
+    DVec3::new(0.0, 0.0, -8.2),
+    DVec3::new(0.0, 0.0, 8.9),
+    DVec3::new(-6.3, -0.2, 2.2),
+    DVec3::new(6.3, -0.2, 2.2),
+    DVec3::new(-1.8, 3.3, 6.9),
+    DVec3::new(1.8, 3.3, 6.9),
+    DVec3::new(0.0, -1.3, 0.0),
+];
+
 /// The local player's aircraft.
 #[derive(Component)]
 pub struct Player;

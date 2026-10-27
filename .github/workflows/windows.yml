@@ -1,0 +1,44 @@
+# Builds the Bevy game for Windows and uploads `Circuit-windows` (circuit.exe + assets) as a run artifact.
+# Terrain tiles are too big for git, so tools/package-windows.sh adds them locally to make the full zip.
+name: windows-build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "game/**"
+      - "packaging/windows/**"
+      - ".github/workflows/windows.yml"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: game
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: game
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Stage
+        shell: pwsh
+        run: |
+          $out = "stage/Circuit"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item target/release/circuit.exe $out
+          Copy-Item -Recurse assets "$out/assets"
+          Copy-Item ../packaging/windows/README.txt $out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Circuit-windows
+          path: game/stage/Circuit
+          retention-days: 30

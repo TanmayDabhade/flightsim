@@ -172,7 +172,7 @@ pub fn placeholder_image(k: TileKey) -> Image {
 }
 
 fn load_rgba(name: &str) -> Option<(Vec<u8>, u32, u32)> {
-    let p = format!("{}/assets/textures/{name}", env!("CARGO_MANIFEST_DIR"));
+    let p = crate::paths::assets_dir().join("textures").join(name);
     let bytes = std::fs::read(&p).ok()?;
     let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
