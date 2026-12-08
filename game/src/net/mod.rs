@@ -401,7 +401,11 @@ fn pump(
         Role::Client { server, id, heard, hello_t } => {
             let server = *server;
             if now - *heard > TIMEOUT {
-                lost = Some(format!("Lost the connection to {server}"));
+                lost = Some(if id.is_some() {
+                    format!("Lost the connection to {server}")
+                } else {
+                    format!("Couldn't reach {server}: is the game hosted there, and is UDP port {} open?", server.port())
+                });
             } else if id.is_none() {
                 if now - *hello_t >= HELLO_EVERY {
                     *hello_t = now;
@@ -659,6 +663,10 @@ pub fn run_server(port: u16) -> std::io::Result<()> {
     let sock = UdpSocket::bind(("0.0.0.0", port))?;
     sock.set_read_timeout(Some(std::time::Duration::from_millis(50)))?;
     println!("Circuit relay listening on UDP port {port}. Players join with: circuit --join <this machine's address>:{port}");
+    // the server shows up in the menu's list of games on the local network too
+    let beacon = UdpSocket::bind(("0.0.0.0", 0)).and_then(|s| s.set_broadcast(true).map(|_| s)).ok();
+    let mut beacon_t = f64::NEG_INFINITY;
+    let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Server".into());
     let start = std::time::Instant::now();
     let mut relay = Relay::new(None);
     let mut buf = [0u8; 2048];
@@ -672,6 +680,14 @@ pub fn run_server(port: u16) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
         outs.extend(relay.tick(now));
+        if now - beacon_t >= 1.0
+            && let Some(b) = &beacon
+        {
+            beacon_t = now;
+            let bytes = lan::encode(&lan::Beacon { name: format!("{host} server"), port, pilots: relay.peer_count().min(255) as u8 });
+            let _ = b.send_to(&bytes, (std::net::Ipv4Addr::BROADCAST, lan::BEACON_PORT));
+            let _ = b.send_to(&bytes, (std::net::Ipv4Addr::LOCALHOST, lan::BEACON_PORT));
+        }
         for o in outs {
             if let Out::Send(a, b) = o {
                 let _ = sock.send_to(&b, a);

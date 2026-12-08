@@ -25,7 +25,13 @@ struct Peer {
     aircraft: u8,
     seen: f64,
     last_seq: Option<u32>,
+    /// Chat allowance: refills at `CHAT_RATE` lines a second up to `CHAT_BURST`.
+    chat_tokens: f64,
+    chat_t: f64,
 }
+
+const CHAT_BURST: f64 = 5.0;
+const CHAT_RATE: f64 = 0.5;
 
 pub struct Relay {
     peers: HashMap<SocketAddr, Peer>,
@@ -104,7 +110,7 @@ impl Relay {
                 }
                 let id = self.fresh_id();
                 let name = if name.trim().is_empty() { format!("Pilot {id}") } else { name };
-                self.peers.insert(from, Peer { id, name: name.clone(), aircraft, seen: now, last_seq: None });
+                self.peers.insert(from, Peer { id, name: name.clone(), aircraft, seen: now, last_seq: None, chat_tokens: CHAT_BURST, chat_t: now });
                 out.push(Out::Send(from, proto::encode(&Msg::Welcome { id })));
                 let joined = Msg::Chat { id, text: format!("{name} joined") };
                 self.broadcast(&joined, None, true, &mut out);
@@ -128,6 +134,12 @@ impl Relay {
             Msg::Chat { text, .. } => {
                 let Some(p) = self.peers.get_mut(&from) else { return out };
                 p.seen = now;
+                p.chat_tokens = (p.chat_tokens + (now - p.chat_t) * CHAT_RATE).min(CHAT_BURST);
+                p.chat_t = now;
+                if p.chat_tokens < 1.0 {
+                    return out; // flooding: dropped
+                }
+                p.chat_tokens -= 1.0;
                 let m = Msg::Chat { id: p.id, text };
                 self.broadcast(&m, None, true, &mut out);
             }
@@ -274,6 +286,16 @@ mod tests {
         assert_eq!(r.peer_count(), 1);
         assert!(sends(&out).iter().any(|(to, m)| *to == addr(2) && *m == Msg::Bye { id: a }));
         assert!(locals(&out).contains(&Msg::Bye { id: a }));
+    }
+
+    #[test]
+    fn chat_floods_are_cut_off() {
+        let mut r = Relay::new(Some(("Host".into(), 0)));
+        hello(&mut r, addr(1), "A", 0.0);
+        let chat = proto::encode(&Msg::Chat { id: 0, text: "spam".into() });
+        let n = (0..20).filter(|_| !locals(&r.receive(addr(1), &chat, 1.0)).is_empty()).count();
+        assert_eq!(n, CHAT_BURST as usize);
+        assert!(!locals(&r.receive(addr(1), &chat, 4.0)).is_empty(), "allowance refills");
     }
 
     #[test]
