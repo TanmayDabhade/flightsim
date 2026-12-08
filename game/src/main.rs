@@ -39,6 +39,17 @@ fn main() {
         }
         return;
     }
+    if let Some(addr) = &args.bot {
+        let Some(server) = net::resolve(addr) else {
+            eprintln!("circuit: can't find {addr}");
+            std::process::exit(1);
+        };
+        if let Err(e) = net::bot::run_bots(server, args.bots.max(1)) {
+            eprintln!("circuit bots: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {

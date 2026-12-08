@@ -6,9 +6,11 @@
 //!     circuit --host [port] [--name Maverick]     host a game (default port 47800)
 //!     circuit --join 192.168.1.20[:port]          join one
 //!     circuit --server [port]                     headless relay, no window
+//!     circuit --bot 127.0.0.1 [--bots 3]          test pilots circling the Bay, no window
 //!
 //! The menu can host and join too, and lists games on the local network (lan.rs).
 
+pub mod bot;
 pub mod entry;
 pub mod interp;
 pub mod lan;
@@ -43,6 +45,9 @@ pub struct NetArgs {
     pub join: Option<String>,
     pub server: Option<u16>,
     pub name: Option<String>,
+    /// `--bot <server> [--bots N]`: windowless test pilots.
+    pub bot: Option<String>,
+    pub bots: usize,
 }
 
 impl NetArgs {
@@ -64,6 +69,8 @@ impl NetArgs {
                 "--server" => a.server = Some(port(&mut it)),
                 "--join" => a.join = it.next(),
                 "--name" => a.name = it.next(),
+                "--bot" => a.bot = it.next(),
+                "--bots" => a.bots = it.next().and_then(|n| n.parse().ok()).unwrap_or(1),
                 _ => {}
             }
         }

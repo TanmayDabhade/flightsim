@@ -42,6 +42,7 @@ UDP, so there is no lag on your own controls and the others are smoothed.
   circuit --host [port] [--name Maverick]   # host (default port 47800)
   circuit --join 192.168.1.20[:port]         # join
   circuit --server [port]                    # headless relay, no window (e.g. on a cloud VM)
+  circuit --bot 127.0.0.1 --bots 3           # test pilots circling the Bay, to try it alone
   ```
 - **In flight:** others appear with name tags and on the radar (white above you, blue below). **Enter** or
   **/** to chat. After a crash, or while stopped on the ground, **Tab** cycles the camera through the other
