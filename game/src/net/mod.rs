@@ -250,7 +250,7 @@ impl Plugin for NetPlugin {
         })
         .add_plugins((lan::LanPlugin, entry::EntryPlugin, panel::PanelPlugin))
         .add_systems(Update, pump.after(Frame::Input).before(Frame::Follow))
-        .add_systems(Update, (follow_remotes, collide, traffic).chain().in_set(Frame::Follow))
+        .add_systems(Update, (follow_remotes, collide, traffic, tell_tower).chain().in_set(Frame::Follow))
         .add_systems(Update, spectate.in_set(Frame::Input))
         .add_systems(Update, tags.after(Frame::Place))
         .add_systems(Last, goodbye);
@@ -657,6 +657,28 @@ fn traffic(mut game: ResMut<Game>, sim: Res<Sim>, net: Res<Net>, q: Query<(&Remo
     let msg = found.map(|f| f.1);
     if game.traffic != msg {
         game.traffic = msg;
+    }
+}
+
+/// Keep the game's list of the other pilots (for the tower) up to date, a few times a second.
+fn tell_tower(mut game: ResMut<Game>, net: Res<Net>, time: Res<Time<Real>>, q: Query<(&Remote, &Pose, &Visibility)>, mut last: Local<f64>) {
+    let now = time.elapsed_secs_f64();
+    if now - *last < 0.25 {
+        return;
+    }
+    *last = now;
+    let mut others = vec![];
+    for (r, pose, vis) in &q {
+        let Some(s) = r.track.latest() else { continue };
+        if *vis == Visibility::Hidden || s.flags & proto::FLAG_CRASHED != 0 {
+            continue;
+        }
+        let g = crate::geo::from_ecef(pose.pos);
+        let up = crate::geo::to_ecef(g.lat, g.lon, 1.0) - crate::geo::to_ecef(g.lat, g.lon, 0.0);
+        others.push(crate::game::Other { name: net.name_of(r.id), lat: g.lat, lon: g.lon, alt: g.h, vs: s.vel.dot(up), on_ground: s.flags & proto::FLAG_ON_GROUND != 0 });
+    }
+    if game.others != others {
+        game.others = others;
     }
 }
 

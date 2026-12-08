@@ -41,6 +41,38 @@ pub enum World {
     Ready,
 }
 
+/// Another pilot, as the tower sees them (multiplayer; net.rs keeps the list).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Other {
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+    /// MSL metres, and vertical speed (m/s, up positive).
+    pub alt: f64,
+    pub vs: f64,
+    pub on_ground: bool,
+}
+
+/// What the tower knows about the runways at `site` from the other pilots: someone on a runway, or someone
+/// low and close in the air (on final or just departed), by name.
+pub fn runway_traffic(set: &AirportSet, site: usize, others: &[Other]) -> Option<String> {
+    let ap = set.list.get(site)?;
+    for o in others {
+        if let Some((i, Pave::Runway)) = set.pavement(o.lat, o.lon)
+            && i == site
+        {
+            return Some(format!("traffic on the runway, {}", o.name));
+        }
+    }
+    for o in others {
+        let d = geo::distance_m(ap.lat, ap.lon, o.lat, o.lon);
+        if !o.on_ground && d < 7000.0 && o.alt - ap.elev < 450.0 && o.vs < 1.0 {
+            return Some(format!("traffic on final, {}", o.name));
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartKind {
     Parking,
@@ -176,6 +208,8 @@ pub struct Game {
     pub outbox: Vec<String>,
     /// Another pilot on a converging course (net.rs), for the warning line.
     pub traffic: Option<String>,
+    /// The other pilots (multiplayer), for the tower.
+    pub others: Vec<Other>,
 }
 
 impl Game {
@@ -287,6 +321,7 @@ impl Plugin for GamePlugin {
             slot: 0,
             outbox: vec![],
             traffic: None,
+            others: vec![],
         })
         .add_systems(Startup, setup)
         .add_systems(Update, (keys.in_set(Frame::Input), (events, watch).chain().after(Frame::Input).before(Frame::Follow)));
@@ -512,7 +547,11 @@ pub fn tower_call(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
             Some(p) if p.dest == i => format!("runway {}", set.list[i].runways[p.arr.0].ends[p.arr.1].ident),
             _ => "any runway".into(),
         };
-        game.radio(tower(set, i), format!("{CALLSIGN}, {ty}, cleared to land {rwy}. Wind calm."), t);
+        let msg = match game.others.iter().find(|o| o.on_ground && matches!(set.pavement(o.lat, o.lon), Some((a, Pave::Runway)) if a == i)) {
+            Some(o) => format!("{CALLSIGN}, {ty}, continue approach, {} is on the runway. Be ready to go around.", o.name),
+            None => format!("{CALLSIGN}, {ty}, cleared to land {rwy}. Wind calm."),
+        };
+        game.radio(tower(set, i), msg, t);
         return;
     }
     if game.atc == Atc::TaxiOut && in_hold_zone(game, set, &ctx.sim) {
@@ -532,6 +571,11 @@ pub fn tower_call(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
     }
     let dep_name = |game: &Game| game.dep.map(|d| set.list[d.airport].runways[d.runway].ends[d.end].ident.clone()).unwrap_or_default();
     if game.atc == Atc::TaxiOut && in_hold_zone(game, set, &ctx.sim) {
+        if let Some(why) = runway_traffic(set, site, &game.others) {
+            let n = dep_name(game);
+            game.radio(tower(set, site), format!("{CALLSIGN}, hold short runway {n}, {why}. Call again when it's clear."), t);
+            return;
+        }
         game.atc = Atc::Cleared;
         game.cleared = true;
         let n = dep_name(game);
@@ -1109,6 +1153,19 @@ mod tests {
         assert!(std::ptr::eq(aircraft::by_id(&old.aircraft), &aircraft::F18));
         assert_eq!(best_key(&aircraft::F18, "KSFO"), "KSFO");
         assert_eq!(best_key(&aircraft::C172, "KSFO"), "c172s:KSFO");
+    }
+
+    #[test]
+    fn tower_sees_traffic_on_the_runway_and_on_final() {
+        let set = AirportSet::parse(br#"{"format":1,"airports":[{"ident":"KTST","name":"Test Field","lat":37.6,"lon":-122.3,"elev":5.0,
+            "runways":[{"width":45.0,"ends":[{"ident":"09","lat":37.6,"lon":-122.31,"disp":0.0},{"ident":"27","lat":37.6,"lon":-122.29,"disp":0.0}]}]}]}"#)
+            .unwrap();
+        let o = |lat: f64, lon: f64, alt: f64, vs: f64, on_ground: bool| Other { name: "Goose".into(), lat, lon, alt, vs, on_ground };
+        assert_eq!(runway_traffic(&set, 0, &[]), None);
+        assert!(runway_traffic(&set, 0, &[o(37.6, -122.3, 5.0, 0.0, true)]).unwrap().contains("on the runway"));
+        assert!(runway_traffic(&set, 0, &[o(37.6, -122.34, 200.0, -3.0, false)]).unwrap().contains("on final"));
+        assert_eq!(runway_traffic(&set, 0, &[o(37.6, -122.34, 2000.0, 0.0, false)]), None, "high overhead");
+        assert_eq!(runway_traffic(&set, 0, &[o(37.61, -122.3, 5.0, 0.0, true)]), None, "parked off the runway");
     }
 
     #[test]

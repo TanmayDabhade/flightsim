@@ -37,9 +37,11 @@ LAN discovery (`net/lan.rs`): relays broadcast a beacon (name, port, pilot count
   (stand, runway spot, distance out on the approach).
 - Others get name tags, appear on the radar and the flight-bag map, can be watched with Tab after a crash or
   while stopped, trigger a traffic alert on converging courses (closest approach under 300 m within 25 s),
-  and collide (within 11 m with one of them moving). Landings and crashes are announced in chat.
+  and collide (within 11 m with one of them moving). Landings and crashes are announced in chat. The tower
+  holds you short while another pilot is on the runway or on final, and warns you on approach if the runway is
+  occupied.
 
 ## Not (yet)
 
-No NAT traversal (the host forwards UDP 47800 for internet play), no host migration, no shared ATC or
-runway sequencing, no anti-cheat beyond id ownership.
+No NAT traversal (the host forwards UDP 47800 for internet play), no host migration, no tower-assigned landing
+sequence, no anti-cheat beyond id ownership.
