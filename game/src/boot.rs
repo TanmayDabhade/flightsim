@@ -1,5 +1,5 @@
-//! Opening the game: the menu comes up on its own, over a plain backdrop, with no 3-D view, no terrain streaming
-//! and no airport models. Pressing Fly loads the world: the airport models are made, the view switches on, and
+//! Opening the game: the menu comes up on its own, over an opaque backdrop (the 3-D view behind it shows only sky),
+//! with no terrain streaming and no airport models. Pressing Fly loads the world: the airport models are made, and
 //! the terrain around the start streams in behind a loading screen; the flight starts once the ground is in
 //! (or after `MAX_WAIT`, so a slow disk never strands you there).
 
@@ -73,17 +73,10 @@ fn load(
     mut game: ResMut<Game>,
     mut ctx: StartCtx,
     time: Res<Time<Real>>,
-    mut cams: Query<&mut Camera, With<Camera3d>>,
     mut settled: Local<u32>,
     mut models: Local<bool>,
 ) {
     let now = time.elapsed_secs_f64();
-    let on = game.world != World::Unloaded;
-    for mut c in &mut cams {
-        if c.is_active != on {
-            c.is_active = on;
-        }
-    }
     let World::Loading(since) = game.world else { return };
     let Some(t0) = since else {
         // first frame of loading: make the airport models (once per run)

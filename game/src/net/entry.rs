@@ -114,7 +114,7 @@ impl Plugin for EntryPlugin {
         let prefs: Prefs = game::load_json(PREFS_FILE).unwrap_or_default();
         app.insert_resource(Entry { open: None, addr: prefs.addr })
             .add_systems(Startup, spawn)
-            .add_systems(Update, (open_chat, typing).chain().before(Frame::Input))
+            .add_systems(Update, (open_chat, typing, quick_chat).chain().before(Frame::Input))
             .add_systems(Update, show);
     }
 }
@@ -145,6 +145,23 @@ fn open_chat(keys: Res<ButtonInput<KeyCode>>, game: Res<Game>, net: Res<Net>, mu
     if entry.open.is_none() && game.screen == Screen::Flying && net.my_id().is_some() && !game.efb_open && (keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Slash)) {
         entry.begin(Field::Chat, &net);
     }
+}
+
+/// F1-F4 in flight: the calls you'd otherwise type, with where you are filled in.
+pub const QUICK: [(KeyCode, &str); 4] = [(KeyCode::F1, "ready"), (KeyCode::F2, "taking off"), (KeyCode::F3, "on final"), (KeyCode::F4, "good flight!")];
+
+fn quick_chat(keys: Res<ButtonInput<KeyCode>>, game: Res<Game>, mut net: ResMut<Net>, entry: Res<Entry>, sim: Res<crate::sim::Sim>, airports: Res<crate::airports::Airports>) {
+    if entry.open.is_some() || game.screen != Screen::Flying || net.my_id().is_none() || net.request.is_some() {
+        return;
+    }
+    let Some(&(_, what)) = QUICK.iter().find(|(k, _)| keys.just_pressed(*k)) else { return };
+    let g = sim.geo();
+    let at = airports.0.nearest(g.lat, g.lon).filter(|(_, d)| *d < 15_000.0).map(|(i, _)| airports.0.list[i].ident.clone());
+    let text = match (what, at) {
+        ("good flight!", _) | (_, None) => what.to_string(),
+        (w, Some(ap)) => format!("{w} at {ap}"),
+    };
+    net.request = Some(Request::Chat(text));
 }
 
 fn typing(mut ev: MessageReader<KeyboardInput>, mut keys: ResMut<ButtonInput<KeyCode>>, mut entry: ResMut<Entry>, mut net: ResMut<Net>, game: Res<Game>) {
@@ -241,7 +258,7 @@ fn show(
                 Some(id) => format!("Watching {}   ·   Tab for the next pilot", net.name_of(id)),
                 None if entry.is(Field::Chat) => who,
                 None if super::may_watch(&game, &sim) => format!("{who}   ·   Enter to chat · Tab to watch the others"),
-                None => format!("{who}   ·   Enter to chat"),
+                None => format!("{who}   ·   Enter to chat · F1-F4 quick calls"),
             }
         };
         let board = net.leaderboard();

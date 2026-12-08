@@ -107,8 +107,9 @@ fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 
     commands.spawn((
         Camera3d::default(),
-        // off until the world loads (boot.rs): the game opens on the menu alone
-        Camera { order: -1, is_active: false, ..default() },
+        // stays active even before the world loads: the atmosphere's environment-map pass needs a view to
+        // bind (bevy_pbr panics without one); the menu's opaque backdrop hides it meanwhile (boot.rs)
+        Camera { order: -1, ..default() },
         RenderTarget::Image(image.into()),
         Projection::Perspective(PerspectiveProjection { fov: FOV_DEG.to_radians(), near: 0.3, far: 2.0e7, ..default() }),
         AtmosphereSettings { aerial_view_lut_max_distance: 1.5e5, ..default() },
