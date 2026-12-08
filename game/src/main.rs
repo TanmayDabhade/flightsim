@@ -15,6 +15,7 @@ mod hud;
 mod input;
 mod jet;
 mod menu;
+mod net;
 mod origin;
 mod pacing;
 mod plan;
@@ -29,6 +30,14 @@ mod ui;
 use bevy::prelude::*;
 
 fn main() {
+    let args = net::NetArgs::parse(std::env::args().skip(1));
+    if let Some(port) = args.server {
+        if let Err(e) = net::run_server(port) {
+            eprintln!("circuit relay: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
@@ -58,6 +67,7 @@ fn main() {
             efb::EfbPlugin,
             sound::SoundPlugin,
             pacing::PacingPlugin,
+            net::NetPlugin { args },
         ))
         .run();
 }

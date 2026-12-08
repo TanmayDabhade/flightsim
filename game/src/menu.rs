@@ -106,6 +106,8 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, airports: Res<Airports>, mut
                             }
                         });
 
+                    crate::net::panel::build(sheet, f);
+
                     sheet.spawn(Node { column_gap: Val::Px(12.0), align_items: AlignItems::Stretch, ..default() }).with_children(|row| {
                         // airport grid
                         row.spawn(glass(Node {

@@ -205,17 +205,26 @@ impl Game {
 
 /* ---------- saved files ---------- */
 
+/// Where settings and records live: Application Support on macOS, %APPDATA% on Windows, XDG elsewhere.
 fn data_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/Circuit"))
+    if cfg!(target_os = "windows") {
+        let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("LOCALAPPDATA"))?;
+        return Some(PathBuf::from(base).join("Circuit"));
+    }
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    if cfg!(target_os = "macos") {
+        return Some(home.join("Library/Application Support/Circuit"));
+    }
+    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
+    Some(base.join("circuit"))
 }
 
-fn load_json<T: for<'de> Deserialize<'de>>(name: &str) -> Option<T> {
+pub fn load_json<T: for<'de> Deserialize<'de>>(name: &str) -> Option<T> {
     let bytes = std::fs::read(data_dir()?.join(name)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
-fn save_json<T: Serialize>(name: &str, v: &T) {
+pub fn save_json<T: Serialize>(name: &str, v: &T) {
     let Some(dir) = data_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(s) = serde_json::to_vec_pretty(v) {

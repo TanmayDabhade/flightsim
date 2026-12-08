@@ -1,0 +1,687 @@
+//! Multiplayer: other pilots' aircraft in your sky. One game hosts (it runs the relay and is pilot 0) or a
+//! headless `circuit --server` does; everyone else joins it over UDP. Each game flies its own aircraft with its
+//! own physics and only shares where it is, so there is no lag on your own controls; the others are drawn a
+//! moment in the past, smoothed (interp.rs).
+//!
+//!     circuit --host [port] [--name Maverick]     host a game (default port 47800)
+//!     circuit --join 192.168.1.20[:port]          join one
+//!     circuit --server [port]                     headless relay, no window
+//!
+//! The menu can host and join too, and lists games on the local network (lan.rs).
+
+pub mod entry;
+pub mod interp;
+pub mod lan;
+pub mod panel;
+pub mod proto;
+pub mod relay;
+
+use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+
+use bevy::prelude::*;
+
+use crate::aircraft;
+use crate::craft::{Anim, Pose};
+use crate::game::{Game, Screen};
+use crate::jet::{spawn_jet, JetKit};
+use crate::origin::{Frame, RenderOrigin};
+use crate::sim::Sim;
+use interp::Track;
+use proto::{Msg, RosterEntry, Snap, DEFAULT_PORT, TIMEOUT};
+use relay::{Out, Relay, HOST_ID};
+
+/// Our state goes out this often (Hz).
+const SEND_HZ: f64 = 20.0;
+const HELLO_EVERY: f64 = 1.0;
+
+/// What the command line asked for.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct NetArgs {
+    pub host: Option<u16>,
+    pub join: Option<String>,
+    pub server: Option<u16>,
+    pub name: Option<String>,
+}
+
+impl NetArgs {
+    pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Self {
+        let mut a = NetArgs::default();
+        let mut it = args.into_iter().peekable();
+        let port = |it: &mut std::iter::Peekable<I::IntoIter>| -> u16 {
+            match it.peek().and_then(|s| s.parse::<u16>().ok()) {
+                Some(p) => {
+                    it.next();
+                    p
+                }
+                None => DEFAULT_PORT,
+            }
+        };
+        while let Some(s) = it.next() {
+            match s.as_str() {
+                "--host" => a.host = Some(port(&mut it)),
+                "--server" => a.server = Some(port(&mut it)),
+                "--join" => a.join = it.next(),
+                "--name" => a.name = it.next(),
+                _ => {}
+            }
+        }
+        a
+    }
+}
+
+/// "host", "host:port", "[v6]:port": a port is added when missing.
+pub fn resolve(addr: &str) -> Option<SocketAddr> {
+    let addr = addr.trim();
+    if addr.is_empty() {
+        return None;
+    }
+    if let Ok(a) = addr.parse::<SocketAddr>() {
+        return Some(a);
+    }
+    let has_port = addr.matches(':').count() == 1 && addr.rsplit(':').next().is_some_and(|p| p.parse::<u16>().is_ok());
+    let full = if has_port {
+        addr.to_string()
+    } else if addr.contains(':') {
+        format!("[{}]:{DEFAULT_PORT}", addr.trim_matches(['[', ']']))
+    } else {
+        format!("{addr}:{DEFAULT_PORT}")
+    };
+    let all: Vec<SocketAddr> = full.to_socket_addrs().ok()?.collect();
+    all.iter().find(|a| a.is_ipv4()).or(all.first()).copied()
+}
+
+pub fn aircraft_index(ac: &aircraft::Aircraft) -> u8 {
+    aircraft::ALL.iter().position(|a| std::ptr::eq(*a, ac)).unwrap_or(0) as u8
+}
+
+pub enum Role {
+    Off,
+    Host { relay: Relay, port: u16 },
+    Client { server: SocketAddr, id: Option<u16>, heard: f64, hello_t: f64 },
+}
+
+#[derive(Resource)]
+pub struct Net {
+    pub role: Role,
+    socket: Option<UdpSocket>,
+    pub roster: Vec<RosterEntry>,
+    /// One line for the menu and HUD: "Hosting on port 47800 · 3 pilots", "Connecting to ...", errors.
+    pub status: String,
+    pub name: String,
+    seq: u32,
+    send_t: f64,
+    /// A requested change, applied by `pump` (it has the world access the change needs).
+    pub request: Option<Request>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Request {
+    Host(u16),
+    Join(String),
+    Leave,
+    Chat(String),
+}
+
+impl Net {
+    pub fn active(&self) -> bool {
+        !matches!(self.role, Role::Off)
+    }
+
+    pub fn my_id(&self) -> Option<u16> {
+        match &self.role {
+            Role::Off => None,
+            Role::Host { .. } => Some(HOST_ID),
+            Role::Client { id, .. } => *id,
+        }
+    }
+
+    pub fn name_of(&self, id: u16) -> String {
+        self.roster.iter().find(|e| e.id == id).map(|e| e.name.clone()).unwrap_or_else(|| format!("Pilot {id}"))
+    }
+
+    /// Everyone on, as one short line for the HUD.
+    pub fn pilots_line(&self) -> String {
+        match self.roster.len() {
+            0 => String::new(),
+            n => format!("{n} pilot{} · {}", if n == 1 { "" } else { "s" }, self.roster.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", ")),
+        }
+    }
+
+    pub fn names(&self) -> String {
+        self.roster.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", ")
+    }
+
+    fn send(&self, to: SocketAddr, bytes: &[u8]) {
+        if let Some(s) = &self.socket {
+            // a full send buffer or an unreachable peer is just a lost datagram
+            let _ = s.send_to(bytes, to);
+        }
+    }
+
+    fn flush(&self, outs: Vec<Out>, local: &mut Vec<Msg>) {
+        for o in outs {
+            match o {
+                Out::Send(a, b) => self.send(a, &b),
+                Out::Local(m) => local.push(m),
+            }
+        }
+    }
+}
+
+/// Another pilot's aircraft.
+#[derive(Component)]
+pub struct Remote {
+    pub id: u16,
+    pub track: Track,
+}
+
+/// The name floating over another pilot's aircraft.
+#[derive(Component)]
+struct NameTag(u16);
+
+pub struct NetPlugin {
+    pub args: NetArgs,
+}
+
+impl Plugin for NetPlugin {
+    fn build(&self, app: &mut App) {
+        let prefs: entry::Prefs = crate::game::load_json(entry::PREFS_FILE).unwrap_or_default();
+        let name = self.args.name.clone().or_else(|| std::env::var("CIRCUIT_NAME").ok()).or_else(|| Some(prefs.name).filter(|n| !n.trim().is_empty())).or_else(|| std::env::var("USERNAME").ok()).or_else(|| std::env::var("USER").ok()).unwrap_or_else(|| "Pilot".into());
+        let request = match (&self.args.host, &self.args.join) {
+            (Some(p), _) => Some(Request::Host(*p)),
+            (None, Some(j)) => Some(Request::Join(j.clone())),
+            _ => None,
+        };
+        app.insert_resource(Net {
+            role: Role::Off,
+            socket: None,
+            roster: vec![],
+            status: String::new(),
+            name: proto::clean(&name, proto::MAX_NAME),
+            seq: 0,
+            send_t: f64::NEG_INFINITY,
+            request,
+        })
+        .add_plugins((lan::LanPlugin, entry::EntryPlugin, panel::PanelPlugin))
+        .add_systems(Update, pump.after(Frame::Input).before(Frame::Follow))
+        .add_systems(Update, follow_remotes.in_set(Frame::Follow))
+        .add_systems(Update, tags.after(Frame::Place))
+        .add_systems(Last, goodbye);
+    }
+}
+
+fn open(port: u16) -> std::io::Result<UdpSocket> {
+    let s = UdpSocket::bind(("0.0.0.0", port))?;
+    s.set_nonblocking(true)?;
+    Ok(s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pump(
+    mut commands: Commands,
+    mut net: ResMut<Net>,
+    mut game: ResMut<Game>,
+    sim: Res<Sim>,
+    time: Res<Time<Real>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    kit: Option<ResMut<JetKit>>,
+    mut remotes: Query<(Entity, &mut Remote)>,
+    tags: Query<(Entity, &NameTag)>,
+    fonts: Res<crate::ui::Fonts>,
+) {
+    let now = time.elapsed_secs_f64();
+    let me = aircraft_index(game.aircraft());
+    let mut local: Vec<Msg> = vec![];
+
+    // requested changes
+    if let Some(req) = net.request.take() {
+        let leaving = matches!(req, Request::Host(_) | Request::Join(_) | Request::Leave);
+        if leaving && net.active() {
+            leave(&mut net);
+            for (e, _) in &remotes {
+                commands.entity(e).despawn();
+            }
+            for (e, _) in &tags {
+                commands.entity(e).despawn();
+            }
+        }
+        match req {
+            Request::Host(port) => match open(port) {
+                Ok(s) => {
+                    net.socket = Some(s);
+                    let name = net.name.clone();
+                    net.role = Role::Host { relay: Relay::new(Some((name, me))), port };
+                    net.status = format!("Hosting on port {port}");
+                    game.notice(format!("Hosting a multiplayer game on port {port}"));
+                }
+                Err(e) => {
+                    net.status = format!("Can't host on port {port}: {e}");
+                    game.notice(net.status.clone());
+                }
+            },
+            Request::Join(addr) => match (resolve(&addr), open(0)) {
+                (Some(server), Ok(s)) => {
+                    net.socket = Some(s);
+                    net.role = Role::Client { server, id: None, heard: now, hello_t: f64::NEG_INFINITY };
+                    net.status = format!("Connecting to {server}…");
+                }
+                (None, _) => {
+                    net.status = format!("Can't find {addr}");
+                    game.notice(net.status.clone());
+                }
+                (_, Err(e)) => {
+                    net.status = format!("Network error: {e}");
+                    game.notice(net.status.clone());
+                }
+            },
+            Request::Leave => {
+                net.status = String::new();
+            }
+            Request::Chat(text) => {
+                let text = proto::clean(&text, proto::MAX_CHAT);
+                if !text.is_empty() {
+                    match &mut net.role {
+                        Role::Host { relay, .. } => {
+                            let outs = relay.host_chat(&text);
+                            net.flush(outs, &mut local);
+                        }
+                        Role::Client { server, id: Some(id), .. } => {
+                            let (server, id) = (*server, *id);
+                            net.send(server, &proto::encode(&Msg::Chat { id, text }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // incoming
+    let mut buf = [0u8; 2048];
+    loop {
+        let Some(sock) = &net.socket else { break };
+        let (n, from) = match sock.recv_from(&mut buf) {
+            Ok(v) => v,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            // Windows reports an ICMP "port unreachable" from an earlier send as an error on the next receive
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused | ErrorKind::Interrupted) => continue,
+            Err(e) => {
+                warn!("net: {e}");
+                break;
+            }
+        };
+        let bytes = &buf[..n];
+        match &mut net.role {
+            Role::Host { relay, .. } => {
+                let outs = relay.receive(from, bytes, now);
+                net.flush(outs, &mut local);
+            }
+            Role::Client { server, id, heard, .. } => {
+                if from != *server {
+                    continue;
+                }
+                *heard = now;
+                match proto::decode(bytes) {
+                    Some(Msg::Welcome { id: mine }) => {
+                        if id.is_none() {
+                            game.notice(format!("Joined {server} as pilot {mine}"));
+                        }
+                        *id = Some(mine);
+                    }
+                    Some(Msg::Reject { reason }) => {
+                        let s = format!("Couldn't join: {reason}");
+                        net.role = Role::Off;
+                        net.socket = None;
+                        net.status = s.clone();
+                        game.notice(s);
+                        break;
+                    }
+                    Some(m) => local.push(m),
+                    None => {}
+                }
+            }
+            Role::Off => {}
+        }
+    }
+
+    // housekeeping and our own state
+    let due = now - net.send_t >= 1.0 / SEND_HZ;
+    let snap = || Snap {
+        id: 0,
+        seq: 0,
+        t: now,
+        pos: sim.pos,
+        vel: sim.v,
+        q: sim.q,
+        anim: Anim::from_sim(&sim),
+        aircraft: me,
+        flags: (if sim.crashed { proto::FLAG_CRASHED } else { 0 })
+            | (if sim.fs.on_ground { proto::FLAG_ON_GROUND } else { 0 })
+            | (if game.screen != Screen::Flying { proto::FLAG_IDLE } else { 0 }),
+    };
+    let mut lost = None;
+    let name = net.name.clone();
+    let seq = net.seq;
+    match &mut net.role {
+        Role::Host { relay, port } => {
+            let port = *port;
+            relay.set_host_aircraft(me);
+            let mut outs = relay.tick(now);
+            if due {
+                outs.extend(relay.host_state(Snap { seq, ..snap() }));
+            }
+            let n = relay.peer_count() + 1;
+            net.status = format!("Hosting on port {port} · {n} pilot{}", if n == 1 { "" } else { "s" });
+            net.flush(outs, &mut local);
+        }
+        Role::Client { server, id, heard, hello_t } => {
+            let server = *server;
+            if now - *heard > TIMEOUT {
+                lost = Some(format!("Lost the connection to {server}"));
+            } else if id.is_none() {
+                if now - *hello_t >= HELLO_EVERY {
+                    *hello_t = now;
+                    net.send(server, &proto::encode(&Msg::Hello { name, aircraft: me }));
+                }
+            } else if due {
+                let id = id.unwrap();
+                net.send(server, &proto::encode(&Msg::State(Snap { id, seq, ..snap() })));
+                let n = net.roster.len().max(1);
+                net.status = format!("Connected to {server} · {n} pilot{}", if n == 1 { "" } else { "s" });
+            }
+        }
+        Role::Off => {}
+    }
+    if due && net.active() {
+        net.send_t = now;
+        net.seq = net.seq.wrapping_add(1);
+    }
+    if let Some(msg) = lost {
+        net.role = Role::Off;
+        net.socket = None;
+        net.roster.clear();
+        net.status = msg.clone();
+        game.notice(msg);
+        for (e, _) in &remotes {
+            commands.entity(e).despawn();
+        }
+        for (e, _) in &tags {
+            commands.entity(e).despawn();
+        }
+        return;
+    }
+
+    // what we heard
+    let my_id = net.my_id();
+    let mut by_id: HashMap<u16, Mut<Remote>> = HashMap::new();
+    let mut ents: HashMap<u16, Entity> = HashMap::new();
+    for (e, r) in remotes.iter_mut() {
+        ents.insert(r.id, e);
+        by_id.insert(r.id, r);
+    }
+    let mut kit = kit;
+    for m in local {
+        match m {
+            Msg::State(s) if Some(s.id) != my_id => {
+                if let Some(r) = by_id.get_mut(&s.id) {
+                    r.track.push(s, now);
+                } else if let Some(kit) = kit.as_deref_mut() {
+                    if ents.contains_key(&s.id) {
+                        continue; // spawned earlier this frame
+                    }
+                    let mut track = Track::default();
+                    track.push(s, now);
+                    let e = spawn_jet(&mut commands, &mut meshes, &mut mats, kit, Pose { pos: s.pos, q: s.q }, s.anim);
+                    commands.entity(e).insert((Remote { id: s.id, track }, Visibility::Hidden));
+                    ents.insert(s.id, e);
+                    commands.spawn((
+                        NameTag(s.id),
+                        Text::new(net.name_of(s.id)),
+                        fonts.semi(16.0),
+                        TextColor(crate::ui::SKY),
+                        TextShadow::default(),
+                        Node { position_type: PositionType::Absolute, ..default() },
+                        Visibility::Hidden,
+                        GlobalZIndex(1),
+                    ));
+                }
+            }
+            Msg::Roster(list) => {
+                // anyone no longer listed is gone (covers a missed Bye)
+                for (id, e) in &ents {
+                    if !list.iter().any(|x| x.id == *id) {
+                        commands.entity(*e).despawn();
+                    }
+                }
+                for (e, t) in &tags {
+                    if !list.iter().any(|x| x.id == t.0) {
+                        commands.entity(e).despawn();
+                    }
+                }
+                net.roster = list;
+            }
+            Msg::Chat { id, text } => {
+                let from = if id == HOST_ID && matches!(net.role, Role::Host { .. }) { net.name.clone() } else { net.name_of(id) };
+                // join / leave notices come from the relay about the pilot concerned
+                let from = if text.ends_with(" joined") || text.ends_with(" left") { "Server".to_string() } else { from };
+                let t = sim.time;
+                game.radio(from, text, t);
+            }
+            Msg::Bye { id } => {
+                if let Some(e) = ents.remove(&id) {
+                    commands.entity(e).despawn();
+                }
+                for (e, t) in &tags {
+                    if t.0 == id {
+                        commands.entity(e).despawn();
+                    }
+                }
+                if id == HOST_ID && matches!(net.role, Role::Client { .. }) {
+                    let s = "The host ended the game".to_string();
+                    net.role = Role::Off;
+                    net.socket = None;
+                    net.roster.clear();
+                    net.status = s.clone();
+                    game.notice(s);
+                    for e in ents.values() {
+                        commands.entity(*e).despawn();
+                    }
+                    for (e, _) in &tags {
+                        commands.entity(e).despawn();
+                    }
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn leave(net: &mut Net) {
+    let mut sink = vec![];
+    match &mut net.role {
+        Role::Host { relay, .. } => {
+            let outs = relay.shutdown();
+            net.flush(outs, &mut sink);
+        }
+        Role::Client { server, id: Some(id), .. } => {
+            let (server, id) = (*server, *id);
+            net.send(server, &proto::encode(&Msg::Bye { id }));
+        }
+        _ => {}
+    }
+    net.role = Role::Off;
+    net.socket = None;
+    net.roster.clear();
+}
+
+fn goodbye(mut exit: MessageReader<AppExit>, mut net: ResMut<Net>) {
+    if exit.read().next().is_some() && net.active() {
+        leave(&mut net);
+    }
+}
+
+fn follow_remotes(time: Res<Time<Real>>, mut q: Query<(&Remote, &mut Pose, &mut Anim, &mut Visibility)>) {
+    let now = time.elapsed_secs_f64();
+    for (r, mut pose, mut anim, mut vis) in &mut q {
+        let Some(s) = r.track.sample(now) else { continue };
+        let stale = r.track.age(now) > 2.0;
+        let show = s.flags & proto::FLAG_IDLE == 0 && !stale;
+        vis.set_if_neq(if show { Visibility::Inherited } else { Visibility::Hidden });
+        *pose = Pose { pos: s.pos, q: s.q };
+        anim.set_if_neq(s.anim);
+    }
+}
+
+/// Name tags over the others, with their distance; hidden behind us and past 40 km.
+fn tags(
+    net: Res<Net>,
+    sim: Res<Sim>,
+    origin: Res<RenderOrigin>,
+    cams: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    remotes: Query<(&Remote, &Pose, &Visibility), Without<NameTag>>,
+    mut tags: Query<(&NameTag, &mut Node, &mut Text, &mut Visibility), Without<Remote>>,
+) {
+    let Ok((cam, cam_t)) = cams.single() else { return };
+    let size = cam.logical_viewport_size().unwrap_or(Vec2::ONE).max(Vec2::ONE);
+    for (tag, mut node, mut text, mut vis) in &mut tags {
+        let Some((_, pose, rvis)) = remotes.iter().find(|(r, ..)| r.id == tag.0) else {
+            *vis = Visibility::Hidden;
+            continue;
+        };
+        let d = (pose.pos - sim.pos).length();
+        let world = origin.local(pose.pos) + Vec3::Y * 6.0;
+        let on = *rvis != Visibility::Hidden && d < 40_000.0;
+        match cam.world_to_viewport(cam_t, world) {
+            Ok(p) if on => {
+                *vis = Visibility::Inherited;
+                node.left = Val::Percent(100.0 * p.x / size.x);
+                node.top = Val::Percent(100.0 * p.y / size.y);
+                let dist = if d < 1852.0 { format!("{:.0} m", d) } else { format!("{:.1} nm", d / 1852.0) };
+                let s = format!("{} · {dist}", net.name_of(tag.0));
+                if text.0 != s {
+                    text.0 = s;
+                }
+            }
+            _ => *vis = Visibility::Hidden,
+        }
+    }
+}
+
+/// `circuit --server [port]`: the relay alone, no window. Ctrl-C to stop.
+pub fn run_server(port: u16) -> std::io::Result<()> {
+    let sock = UdpSocket::bind(("0.0.0.0", port))?;
+    sock.set_read_timeout(Some(std::time::Duration::from_millis(50)))?;
+    println!("Circuit relay listening on UDP port {port}. Players join with: circuit --join <this machine's address>:{port}");
+    let start = std::time::Instant::now();
+    let mut relay = Relay::new(None);
+    let mut buf = [0u8; 2048];
+    let mut last_count = 0;
+    loop {
+        let now = start.elapsed().as_secs_f64();
+        let mut outs = vec![];
+        match sock.recv_from(&mut buf) {
+            Ok((n, from)) => outs.extend(relay.receive(from, &buf[..n], now)),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset | ErrorKind::Interrupted) => {}
+            Err(e) => return Err(e),
+        }
+        outs.extend(relay.tick(now));
+        for o in outs {
+            if let Out::Send(a, b) = o {
+                let _ = sock.send_to(&b, a);
+            }
+        }
+        if relay.peer_count() != last_count {
+            last_count = relay.peer_count();
+            let names: Vec<_> = relay.roster().into_iter().map(|e| e.name).collect();
+            println!("{} pilot(s): {}", last_count, names.join(", "));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> NetArgs {
+        NetArgs::parse(s.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn parses_the_command_line() {
+        assert_eq!(args("circuit"), NetArgs::default());
+        assert_eq!(args("circuit --host").host, Some(DEFAULT_PORT));
+        assert_eq!(args("circuit --host 5000 --name Ice").host, Some(5000));
+        assert_eq!(args("circuit --host 5000 --name Ice").name.as_deref(), Some("Ice"));
+        assert_eq!(args("circuit --join 10.0.0.2:5000").join.as_deref(), Some("10.0.0.2:5000"));
+        assert_eq!(args("circuit --server").server, Some(DEFAULT_PORT));
+        assert_eq!(args("circuit --server 9000").server, Some(9000));
+    }
+
+    #[test]
+    fn resolves_with_and_without_a_port() {
+        assert_eq!(resolve("127.0.0.1"), Some(SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT))));
+        assert_eq!(resolve("127.0.0.1:5000"), Some(SocketAddr::from(([127, 0, 0, 1], 5000))));
+        assert_eq!(resolve(" 127.0.0.1 "), Some(SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT))));
+        assert!(resolve("localhost").is_some());
+        assert_eq!(resolve(""), None);
+    }
+
+    #[test]
+    fn aircraft_indices_match_the_list() {
+        for (i, a) in aircraft::ALL.iter().enumerate() {
+            assert_eq!(aircraft_index(a) as usize, i);
+        }
+    }
+
+    #[test]
+    fn two_clients_see_each_other_through_a_real_server() {
+        use std::time::{Duration, Instant};
+        let port = { UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() };
+        std::thread::spawn(move || run_server(port));
+        std::thread::sleep(Duration::from_millis(200));
+        let server: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let client = || {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            s
+        };
+        let wait_for = |s: &UdpSocket, want: &dyn Fn(&Msg) -> bool, resend: &dyn Fn()| -> Msg {
+            let end = Instant::now() + Duration::from_secs(3);
+            let mut buf = [0u8; 2048];
+            while Instant::now() < end {
+                resend();
+                if let Ok((n, _)) = s.recv_from(&mut buf)
+                    && let Some(m) = proto::decode(&buf[..n])
+                    && want(&m)
+                {
+                    return m;
+                }
+            }
+            panic!("timed out");
+        };
+        let (a, b) = (client(), client());
+        let hello = |s: &UdpSocket, name: &str| {
+            let m = wait_for(s, &|m| matches!(m, Msg::Welcome { .. }), &|| {
+                s.send_to(&proto::encode(&Msg::Hello { name: name.into(), aircraft: 1 }), server).unwrap();
+            });
+            let Msg::Welcome { id } = m else { unreachable!() };
+            id
+        };
+        let ida = hello(&a, "A");
+        let _idb = hello(&b, "B");
+        let snap = Snap { id: ida, seq: 1, t: 1.0, pos: bevy::math::DVec3::new(1.0, 2.0, 3.0), vel: bevy::math::DVec3::ZERO, q: bevy::math::DQuat::IDENTITY, anim: Anim::default(), aircraft: 1, flags: 0 };
+        let seq = std::cell::Cell::new(1u32);
+        let got = wait_for(&b, &|m| matches!(m, Msg::State(_)), &|| {
+            seq.set(seq.get() + 1);
+            a.send_to(&proto::encode(&Msg::State(Snap { seq: seq.get(), ..snap })), server).unwrap();
+        });
+        let Msg::State(s) = got else { unreachable!() };
+        assert_eq!((s.id, s.pos), (ida, snap.pos));
+        let Msg::Roster(r) = wait_for(&b, &|m| matches!(m, Msg::Roster(r) if r.len() == 2), &|| {}) else { unreachable!() };
+        assert_eq!(r.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+    }
+}
