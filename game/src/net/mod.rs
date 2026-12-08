@@ -116,6 +116,8 @@ pub struct Net {
     pub request: Option<Request>,
     /// After joining, the menu's airport has been set to the one nearest the others (once per join).
     pub placed: bool,
+    /// The pilot the camera is watching (Tab), if any.
+    pub watching: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,10 +208,12 @@ impl Plugin for NetPlugin {
             send_t: f64::NEG_INFINITY,
             request,
             placed: false,
+            watching: None,
         })
         .add_plugins((lan::LanPlugin, entry::EntryPlugin, panel::PanelPlugin))
         .add_systems(Update, pump.after(Frame::Input).before(Frame::Follow))
         .add_systems(Update, (follow_remotes, collide).chain().in_set(Frame::Follow))
+        .add_systems(Update, spectate.in_set(Frame::Input))
         .add_systems(Update, tags.after(Frame::Place))
         .add_systems(Last, goodbye);
     }
@@ -550,6 +554,37 @@ fn follow_remotes(time: Res<Time<Real>>, mut q: Query<(&Remote, &mut Pose, &mut 
         vis.set_if_neq(if show { Visibility::Inherited } else { Visibility::Hidden });
         *pose = Pose { pos: s.pos, q: s.q };
         anim.set_if_neq(s.anim);
+    }
+}
+
+/// Whether we may watch someone else: after a crash (the result card), or stopped on the ground. Our own aircraft
+/// needs the terrain under it while it flies, and the terrain streams around whoever the camera follows.
+pub fn may_watch(game: &Game, sim: &Sim) -> bool {
+    game.screen == Screen::Card || (game.screen == Screen::Flying && sim.fs.on_ground && sim.fs.speed < 2.0)
+}
+
+/// Tab: watch the next pilot, and after the last one our own aircraft again (see `may_watch`); it ends when that
+/// pilot leaves or we start moving.
+fn spectate(keys: Res<ButtonInput<KeyCode>>, game: Res<Game>, sim: Res<Sim>, mut net: ResMut<Net>, mut watch: ResMut<crate::camera::Spectate>, remotes: Query<(Entity, &Remote, &Visibility)>, mut last_screen: Local<Option<Screen>>) {
+    // a new screen (fly again, back to the menu) starts on our own aircraft
+    let fresh = game.is_changed() && *last_screen != Some(game.screen);
+    *last_screen = Some(game.screen);
+    let allowed = may_watch(&game, &sim) && net.active() && !fresh;
+    let mut ids: Vec<(u16, Entity)> = remotes.iter().filter(|(_, _, v)| **v != Visibility::Hidden).map(|(e, r, _)| (r.id, e)).collect();
+    ids.sort_by_key(|x| x.0);
+    let current = watch.0.and_then(|e| ids.iter().position(|x| x.1 == e));
+    if !allowed || (watch.0.is_some() && current.is_none()) {
+        watch.0 = None;
+    } else if keys.just_pressed(KeyCode::Tab) {
+        let next = match current {
+            None => ids.first(),
+            Some(i) => ids.get(i + 1),
+        };
+        watch.0 = next.map(|x| x.1);
+    }
+    let w = watch.0.and_then(|e| ids.iter().find(|x| x.1 == e)).map(|x| x.0);
+    if net.watching != w {
+        net.watching = w;
     }
 }
 

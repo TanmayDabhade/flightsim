@@ -44,7 +44,8 @@ UDP, so there is no lag on your own controls and the others are smoothed.
   circuit --server [port]                    # headless relay, no window (e.g. on a cloud VM)
   ```
 - **In flight:** others appear with name tags and on the radar (white above you, blue below). **Enter** or
-  **/** to chat.
+  **/** to chat. After a crash, or while stopped on the ground, **Tab** cycles the camera through the other
+  pilots.
 - Joining selects the airport nearest the pilots already flying, and each pilot gets their own stand, runway spot
   or place on the approach.
 

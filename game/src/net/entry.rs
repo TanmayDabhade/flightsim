@@ -211,7 +211,9 @@ pub fn save(net: &Net, entry: &Entry) {
     game::save_json(PREFS_FILE, &Prefs { name: net.name.clone(), addr: entry.addr.clone() });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show(
+    sim: Res<crate::sim::Sim>,
     entry: Res<Entry>,
     net: Res<Net>,
     game: Res<Game>,
@@ -229,13 +231,18 @@ fn show(
         }
     }
     if let Ok((mut t, mut c)) = line.single_mut() {
-        let s = if game.screen != Screen::Flying || !net.active() {
+        let s = if !matches!(game.screen, Screen::Flying | Screen::Card) || !net.active() {
             String::new()
         } else if net.my_id().is_none() {
             net.status.clone()
         } else {
             let who = net.pilots_line();
-            if entry.is(Field::Chat) { who } else { format!("{who}   ·   Enter to chat") }
+            match net.watching {
+                Some(id) => format!("Watching {}   ·   Tab for the next pilot", net.name_of(id)),
+                None if entry.is(Field::Chat) => who,
+                None if super::may_watch(&game, &sim) => format!("{who}   ·   Enter to chat · Tab to watch the others"),
+                None => format!("{who}   ·   Enter to chat"),
+            }
         };
         let col = if net.my_id().is_some() { SKY } else { AMBER };
         if t.0 != s {
