@@ -29,7 +29,7 @@ use bevy::prelude::*;
 use crate::aircraft;
 use crate::craft::{Anim, Pose};
 use crate::game::{Game, Screen};
-use crate::jet::{spawn_craft, JetKit, Model};
+use crate::jet::{spawn_craft, JetKit, Look, Model};
 use crate::origin::{Frame, RenderOrigin};
 use crate::sim::Sim;
 use interp::Track;
@@ -545,10 +545,10 @@ fn pump(
     for m in local {
         match m {
             Msg::State(s) if Some(s.id) != my_id => {
-                let class = aircraft::ALL[s.aircraft as usize % aircraft::ALL.len()].class;
+                let look = Look::of(aircraft::ALL[s.aircraft as usize % aircraft::ALL.len()]);
                 // they changed type: drop the old model, the next state brings the new one
                 if let Some(&e) = ents.get(&s.id)
-                    && models.get(e).is_ok_and(|m| m.0 != class)
+                    && models.get(e).is_ok_and(|m| m.0 != look)
                     && by_id.contains_key(&s.id)
                 {
                     commands.entity(e).despawn();
@@ -564,7 +564,7 @@ fn pump(
                     }
                     let mut track = Track::default();
                     track.push(s, now);
-                    let e = spawn_craft(&mut commands, &mut meshes, &mut mats, kit, class, Pose { pos: s.pos, q: s.q }, s.anim);
+                    let e = spawn_craft(&mut commands, &mut meshes, &mut mats, kit, look, Pose { pos: s.pos, q: s.q }, s.anim);
                     commands.entity(e).insert((Remote { id: s.id, track }, Visibility::Hidden));
                     ents.insert(s.id, e);
                     if tags.iter().any(|(_, t)| t.0 == s.id) {

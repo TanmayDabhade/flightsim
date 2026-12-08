@@ -1,8 +1,8 @@
 //! The single-seat twin-tail carrier fighter, ported from src/jet.js: nose toward -Z, wheels touching y = -1.6.
 //! Control surfaces sit on hinge pivots; gear, hook, flames and lights animate. Any number can be spawned with
 //! `spawn_jet`: each follows its own `Pose` and `Anim` (craft.rs), and they share meshes and materials.
-//! The light aircraft get their own high-wing model (`spawn_prop`); `spawn_craft` picks by class, and our own
-//! aircraft's model is swapped when the type changes.
+//! The light aircraft get their own high-wing model (`spawn_prop`) and the F-16C its authored asset (viper.rs);
+//! `spawn_craft` picks by `Look`, and our own aircraft's model is swapped when the type changes.
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -12,8 +12,9 @@ use bevy::prelude::*;
 use crate::geom::{airfoil_surface, cone_z, hemisphere, loft, prism, section, station_at, tube, MeshBuf, Station};
 use crate::craft::{Anim, Player, Pose};
 use crate::origin::{Frame, RenderOrigin};
-use crate::aircraft::Class;
+use crate::aircraft::{self, Aircraft, Class};
 use crate::sim::Sim;
+use crate::viper::{spawn_viper, ViperScenes};
 
 /// Fuselage stations: z, half-width, top, bottom, centre y, superellipse exponent.
 const FUS: [[f32; 6]; 15] = [
@@ -35,14 +36,14 @@ const FUS: [[f32; 6]; 15] = [
 ];
 
 #[derive(Component)]
-struct JetRoot;
+pub(crate) struct JetRoot;
 
 /// The aircraft (its `JetRoot`) a moving part belongs to.
 #[derive(Component, Clone, Copy)]
-struct PartOf(Entity);
+pub(crate) struct PartOf(pub(crate) Entity);
 
 #[derive(Component, Clone, Copy)]
-enum Part {
+pub(crate) enum Part {
     Stab(f32),
     Aileron(f32),
     Flap,
@@ -55,9 +56,30 @@ enum Part {
     Prop,
 }
 
+/// Which model an aircraft is drawn with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Look {
+    /// The twin-tail carrier fighter built here.
+    Hornet,
+    /// The F-16C asset (viper.rs).
+    Viper,
+    /// The high-wing light aircraft built here.
+    Light,
+}
+
+impl Look {
+    pub fn of(ac: &Aircraft) -> Self {
+        match ac.class {
+            Class::Prop => Look::Light,
+            Class::Jet if ac.id == aircraft::F16.id => Look::Viper,
+            Class::Jet => Look::Hornet,
+        }
+    }
+}
+
 /// Which model an aircraft root carries, so a change of type can swap it.
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Model(pub Class);
+pub struct Model(pub Look);
 
 /// A pivot's rest rotation; animation rotates about its local X (the hinge line).
 #[derive(Component)]
@@ -65,12 +87,21 @@ struct Hinge(Quat);
 
 /// Each aircraft's own exhaust materials: their glow follows its throttle.
 #[derive(Component)]
-struct Glow {
-    burner: Handle<StandardMaterial>,
-    flame_outer: Handle<StandardMaterial>,
-    flame_core: Handle<StandardMaterial>,
+pub(crate) struct Glow {
+    pub(crate) burner: Handle<StandardMaterial>,
+    pub(crate) flame_outer: Handle<StandardMaterial>,
+    pub(crate) flame_core: Handle<StandardMaterial>,
     /// The thrust and afterburner the materials were last set for.
-    shown: Option<(f32, f32)>,
+    pub(crate) shown: Option<(f32, f32)>,
+}
+
+/// A new aircraft's own exhaust materials: the nozzle's afterburner glow, the outer flame and its core.
+pub(crate) fn exhaust_mats(mats: &mut Assets<StandardMaterial>) -> (Handle<StandardMaterial>, Handle<StandardMaterial>, Handle<StandardMaterial>) {
+    let burner = mats.add(StandardMaterial { base_color: hex(0x2a2522), perceptual_roughness: 0.5, metallic: 0.7, ..default() });
+    let mut glow = |c: LinearRgba| mats.add(StandardMaterial { base_color: c.into(), unlit: true, alpha_mode: AlphaMode::Add, double_sided: true, cull_mode: None, ..default() });
+    let flame_outer = glow(LinearRgba::new(4.0, 1.2, 0.3, 0.5));
+    let flame_core = glow(LinearRgba::new(1.6, 2.4, 4.0, 0.7));
+    (burner, flame_outer, flame_core)
 }
 
 impl Glow {
@@ -116,6 +147,8 @@ pub struct JetKit {
     meshes: Vec<Handle<Mesh>>,
     /// The light aircraft's meshes, shared the same way.
     prop_meshes: Vec<Handle<Mesh>>,
+    /// The F-16C asset, once `spawn_player` has asked for it.
+    viper: ViperScenes,
 }
 
 impl JetKit {
@@ -163,7 +196,7 @@ impl JetKit {
             skin, skin_flat, dark, intake, metal, tyre, hub, strut_m, white, frame, pit, helmet, visor, suit, radome, yellow, glass,
             nav_red, nav_green, nav_white,
         };
-        Self { mats, meshes: vec![], prop_meshes: vec![] }
+        Self { mats, meshes: vec![], prop_meshes: vec![], viper: ViperScenes::default() }
     }
 }
 
@@ -175,22 +208,24 @@ impl Plugin for JetPlugin {
     }
 }
 
-fn spawn_player(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>, sim: Res<Sim>) {
+fn spawn_player(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>, assets: Res<AssetServer>, sim: Res<Sim>) {
     let mut kit = JetKit::new(&mut mats);
+    kit.viper = ViperScenes::load(&assets);
     let (pos, q) = sim.pose(1.0);
-    let e = spawn_craft(&mut commands, &mut meshes, &mut mats, &mut kit, sim.fs.ac.class, Pose { pos, q }, Anim::from_sim(&sim));
+    let e = spawn_craft(&mut commands, &mut meshes, &mut mats, &mut kit, Look::of(sim.fs.ac), Pose { pos, q }, Anim::from_sim(&sim));
     commands.entity(e).insert(Player);
     commands.insert_resource(kit);
 }
 
-/// The model for an aircraft class.
+/// An aircraft drawn with `look`.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_craft(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut Assets<StandardMaterial>, kit: &mut JetKit, class: Class, pose: Pose, anim: Anim) -> Entity {
-    let e = match class {
-        Class::Jet => spawn_jet(commands, meshes, mats, kit, pose, anim),
-        Class::Prop => spawn_prop(commands, meshes, mats, kit, pose, anim),
+pub fn spawn_craft(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut Assets<StandardMaterial>, kit: &mut JetKit, look: Look, pose: Pose, anim: Anim) -> Entity {
+    let e = match look {
+        Look::Hornet => spawn_jet(commands, meshes, mats, kit, pose, anim),
+        Look::Viper => spawn_viper(commands, meshes, mats, &kit.viper, pose, anim),
+        Look::Light => spawn_prop(commands, meshes, mats, kit, pose, anim),
     };
-    commands.entity(e).insert(Model(class));
+    commands.entity(e).insert(Model(look));
     e
 }
 
@@ -204,7 +239,7 @@ fn swap_player(
     player: Query<(Entity, &Model), With<Player>>,
 ) {
     let Some(mut kit) = kit else { return };
-    let want = sim.fs.ac.class;
+    let want = Look::of(sim.fs.ac);
     for (e, m) in &player {
         if m.0 != want {
             commands.entity(e).despawn();
@@ -402,12 +437,7 @@ pub fn spawn_jet(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut 
         skin, skin_flat, dark, intake, metal, tyre, hub, strut_m, white, frame, pit, helmet, visor, suit, radome, yellow, glass,
         nav_red, nav_green, nav_white,
     } = kit.mats.clone();
-    let burner = mats.add(StandardMaterial { base_color: hex(0x2a2522), perceptual_roughness: 0.5, metallic: 0.7, ..default() });
-    let glow = |mats: &mut Assets<StandardMaterial>, c: LinearRgba| {
-        mats.add(StandardMaterial { base_color: c.into(), unlit: true, alpha_mode: AlphaMode::Add, double_sided: true, cull_mode: None, ..default() })
-    };
-    let flame_outer = glow(&mut *mats, LinearRgba::new(4.0, 1.2, 0.3, 0.5));
-    let flame_core = glow(&mut *mats, LinearRgba::new(1.6, 2.4, 4.0, 0.7));
+    let (burner, flame_outer, flame_core) = exhaust_mats(mats);
 
     let root = commands
         .spawn((
@@ -692,22 +722,24 @@ mod tests {
     }
 
     #[test]
-    fn each_class_gets_its_model_and_the_prop_has_a_propeller() {
+    fn each_look_gets_its_model_and_the_prop_has_a_propeller() {
         let mut world = World::new();
         world.insert_resource(Assets::<Mesh>::default());
         world.insert_resource(Assets::<StandardMaterial>::default());
-        let spawn = |world: &mut World, class: Class| {
+        let spawn = |world: &mut World, look: Look| {
             world
                 .run_system_once(move |mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>| {
                     let mut kit = JetKit::new(&mut mats);
-                    spawn_craft(&mut commands, &mut meshes, &mut mats, &mut kit, class, Pose { pos: bevy::math::DVec3::ZERO, q: bevy::math::DQuat::IDENTITY }, Anim::default())
+                    spawn_craft(&mut commands, &mut meshes, &mut mats, &mut kit, look, Pose { pos: bevy::math::DVec3::ZERO, q: bevy::math::DQuat::IDENTITY }, Anim::default())
                 })
                 .unwrap()
         };
-        let prop = spawn(&mut world, Class::Prop);
-        let jet = spawn(&mut world, Class::Jet);
-        assert_eq!(world.get::<Model>(prop), Some(&Model(Class::Prop)));
-        assert_eq!(world.get::<Model>(jet), Some(&Model(Class::Jet)));
+        let prop = spawn(&mut world, Look::Light);
+        let jet = spawn(&mut world, Look::Hornet);
+        let viper = spawn(&mut world, Look::Viper);
+        assert_eq!(world.get::<Model>(prop), Some(&Model(Look::Light)));
+        assert_eq!(world.get::<Model>(jet), Some(&Model(Look::Hornet)));
+        assert_eq!(world.get::<Model>(viper), Some(&Model(Look::Viper)));
         let mut parts = world.query::<(&Part, &PartOf)>();
         let mut of = |world: &mut World, root: Entity, f: fn(&Part) -> bool| parts.iter(world).filter(|(p, o)| o.0 == root && f(p)).count();
         assert_eq!(of(&mut world, prop, |p| matches!(p, Part::Prop)), 1);
@@ -715,5 +747,14 @@ mod tests {
         assert_eq!(of(&mut world, prop, |p| matches!(p, Part::Aileron(_))), 2);
         assert_eq!(of(&mut world, prop, |p| matches!(p, Part::Rudder)), 1);
         assert_eq!(of(&mut world, jet, |p| matches!(p, Part::Prop)), 0);
+        assert_eq!(of(&mut world, viper, |p| matches!(p, Part::Flame { .. })), 2, "one nozzle: outer flame and core");
+    }
+
+    #[test]
+    fn each_type_has_its_look() {
+        assert_eq!(Look::of(&aircraft::F18), Look::Hornet);
+        assert_eq!(Look::of(&aircraft::F16), Look::Viper);
+        assert_eq!(Look::of(&aircraft::C172), Look::Light);
+        assert_eq!(Look::of(&aircraft::DA40), Look::Light);
     }
 }
