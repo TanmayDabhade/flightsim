@@ -286,7 +286,7 @@ fn pump(
     let mut local: Vec<Msg> = vec![];
 
     // landings and crashes, as chat
-    let said: Vec<String> = game.outbox.drain(..).collect();
+    let said = std::mem::take(&mut game.outbox);
     if net.request.is_none()
         && net.my_id().is_some()
         && let Some(s) = said.into_iter().last()
@@ -342,14 +342,10 @@ fn pump(
             }
             Request::Chat(text) => {
                 let text = proto::clean(&text, proto::MAX_CHAT);
-                if !text.is_empty() {
-                    match &mut net.role {
-                        Role::Client { server, id: Some(id), .. } => {
-                            let (server, id) = (*server, *id);
-                            net.send(server, &proto::encode(&Msg::Chat { id, text }));
-                        }
-                        _ => {}
-                    }
+                if !text.is_empty()
+                    && let Role::Client { server, id: Some(id), .. } = &net.role
+                {
+                    net.send(*server, &proto::encode(&Msg::Chat { id: *id, text }));
                 }
             }
         }
@@ -357,8 +353,7 @@ fn pump(
 
     // incoming
     let mut buf = [0u8; proto::MAX_DATAGRAM * 2];
-    loop {
-        let Some(sock) = &net.socket else { break };
+    while let Some(sock) = &net.socket {
         let (n, from) = match sock.recv_from(&mut buf) {
             Ok(v) => v,
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,

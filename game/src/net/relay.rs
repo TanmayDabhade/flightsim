@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
-use super::proto::{self, Msg, RosterEntry, Snap, MAX_PEERS, TIMEOUT};
+use super::proto::{self, Msg, RosterEntry, MAX_PEERS, TIMEOUT};
 
 /// The hosting pilot's id when the relay runs inside a game.
 pub const HOST_ID: u16 = 0;
@@ -185,6 +185,7 @@ mod tests {
 
     use super::*;
     use crate::craft::Anim;
+    use super::proto::Snap;
 
     fn addr(p: u16) -> SocketAddr {
         SocketAddr::from(([10, 0, 0, 1], p))

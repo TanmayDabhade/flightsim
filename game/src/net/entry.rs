@@ -211,7 +211,7 @@ pub fn save(net: &Net, entry: &Entry) {
     game::save_json(PREFS_FILE, &Prefs { name: net.name.clone(), addr: entry.addr.clone() });
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn show(
     sim: Res<crate::sim::Sim>,
     entry: Res<Entry>,

@@ -29,7 +29,7 @@ pub fn bot_state(i: usize, n: usize, t: f64) -> Snap {
     let mut sim = Sim::airborne(ac, lat, lon, alt, hdg, SPEED, 0.05, 0.0, 0.7);
     // bank into the turn: tan(bank) = v^2 / (r g)
     let bank = (SPEED * SPEED / (RADIUS * 9.81)).atan();
-    sim.q = sim.q * DQuat::from_rotation_z(-bank);
+    sim.q *= DQuat::from_rotation_z(-bank);
     sim.fs.gear_pos = 0.0;
     Snap { id: 0, seq: 0, t, pos: sim.pos, vel: sim.v, q: sim.q, anim: Anim { thrust: 0.7, ..Anim::from_sim(&sim) }, aircraft: (i % aircraft::ALL.len()) as u8, flags: 0 }
 }

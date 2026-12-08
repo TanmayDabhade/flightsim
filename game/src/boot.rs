@@ -107,7 +107,7 @@ fn load(
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn show(
     game: Res<Game>,
     airports: Res<Airports>,
