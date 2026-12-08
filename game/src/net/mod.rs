@@ -813,7 +813,8 @@ fn tags(
                 node.left = Val::Percent(100.0 * p.x / size.x);
                 node.top = Val::Percent(100.0 * p.y / size.y);
                 let dist = if d < 1852.0 { format!("{:.0} m", d) } else { format!("{:.1} nm", d / 1852.0) };
-                let s = format!("{} · {dist}", net.name_of(tag.0));
+                let ty = remotes.iter().find(|(r, ..)| r.id == tag.0).and_then(|(r, ..)| r.track.latest()).map(|l| aircraft::ALL[l.aircraft as usize % aircraft::ALL.len()].short).unwrap_or("");
+                let s = format!("{} · {ty} · {dist}", net.name_of(tag.0));
                 if text.0 != s {
                     text.0 = s;
                 }
