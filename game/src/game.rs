@@ -31,6 +31,48 @@ pub enum Screen {
     Card,
 }
 
+/// The 3-D world (terrain streaming, airport models, the rendered view) waits until the first flight: the game
+/// opens on the menu alone, and the world loads behind a loading screen once there's a place to load.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum World {
+    Unloaded,
+    /// Since this many seconds (real time); `None` until the loader has seen it.
+    Loading(Option<f64>),
+    Ready,
+}
+
+/// Another pilot, as the tower sees them (multiplayer; net.rs keeps the list).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Other {
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+    /// MSL metres, and vertical speed (m/s, up positive).
+    pub alt: f64,
+    pub vs: f64,
+    pub on_ground: bool,
+}
+
+/// What the tower knows about the runways at `site` from the other pilots: someone on a runway, or someone
+/// low and close in the air (on final or just departed), by name.
+pub fn runway_traffic(set: &AirportSet, site: usize, others: &[Other]) -> Option<String> {
+    let ap = set.list.get(site)?;
+    for o in others {
+        if let Some((i, Pave::Runway)) = set.pavement(o.lat, o.lon)
+            && i == site
+        {
+            return Some(format!("traffic on the runway, {}", o.name));
+        }
+    }
+    for o in others {
+        let d = geo::distance_m(ap.lat, ap.lon, o.lat, o.lon);
+        if !o.on_ground && d < 7000.0 && o.alt - ap.elev < 450.0 && o.vs < 1.0 {
+            return Some(format!("traffic on final, {}", o.name));
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartKind {
     Parking,
@@ -158,6 +200,18 @@ pub struct Game {
     pub show_keys: bool,
     pub muted: bool,
     pub efb_open: bool,
+    pub world: World,
+    /// Our multiplayer pilot id (0 alone or hosting): spreads start positions so pilots don't spawn inside each
+    /// other.
+    pub slot: u16,
+    /// Lines for the other pilots (landings, crashes); the network sends them as chat, or drops them alone.
+    pub outbox: Vec<String>,
+    /// Another pilot on a converging course (net.rs), for the warning line.
+    pub traffic: Option<String>,
+    /// The other pilots (multiplayer), for the tower.
+    pub others: Vec<Other>,
+    /// Landings to share (airport ident, score, ft/min); the network sends them for the leaderboard.
+    pub scores_out: Vec<(String, i32, i32)>,
 }
 
 impl Game {
@@ -205,17 +259,26 @@ impl Game {
 
 /* ---------- saved files ---------- */
 
+/// Where settings and records live: Application Support on macOS, %APPDATA% on Windows, XDG elsewhere.
 fn data_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/Circuit"))
+    if cfg!(target_os = "windows") {
+        let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("LOCALAPPDATA"))?;
+        return Some(PathBuf::from(base).join("Circuit"));
+    }
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    if cfg!(target_os = "macos") {
+        return Some(home.join("Library/Application Support/Circuit"));
+    }
+    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
+    Some(base.join("circuit"))
 }
 
-fn load_json<T: for<'de> Deserialize<'de>>(name: &str) -> Option<T> {
+pub fn load_json<T: for<'de> Deserialize<'de>>(name: &str) -> Option<T> {
     let bytes = std::fs::read(data_dir()?.join(name)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
-fn save_json<T: Serialize>(name: &str, v: &T) {
+pub fn save_json<T: Serialize>(name: &str, v: &T) {
     let Some(dir) = data_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(s) = serde_json::to_vec_pretty(v) {
@@ -256,6 +319,12 @@ impl Plugin for GamePlugin {
             show_keys: true,
             muted: false,
             efb_open: false,
+            world: World::Unloaded,
+            slot: 0,
+            outbox: vec![],
+            traffic: None,
+            others: vec![],
+            scores_out: vec![],
         })
         .add_systems(Startup, setup)
         .add_systems(Update, (keys.in_set(Frame::Input), (events, watch).chain().after(Frame::Input).before(Frame::Follow)));
@@ -325,8 +394,11 @@ pub fn reset(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
     match start {
         StartKind::Parking => {
             let g = ctx.graphs.get(&ctx.airports, ai);
-            // the stand nearest the middle of the field, facing the taxiway it joins
-            let (si, sn) = g.stand_near(ap, DVec2::ZERO).unwrap();
+            // the stand nearest the middle of the field (the slot-th nearest in multiplayer), facing the taxiway it joins
+            let mut by_dist: Vec<usize> = (0..ap.stands.len()).collect();
+            by_dist.sort_by(|a, b| ap.stands[*a].pos.length().total_cmp(&ap.stands[*b].pos.length()));
+            let want = ap.stands[by_dist[game.slot as usize % by_dist.len()]].pos;
+            let (si, sn) = g.stand_near(ap, want).unwrap();
             let p = ap.stands[si].pos;
             let toward = g.route_to(p, goal.unwrap_or(sn)).and_then(|pts| pts.into_iter().find(|q| q.distance(p) > 3.0)).unwrap_or(p + DVec2::Y);
             let d = toward - p;
@@ -338,7 +410,9 @@ pub fn reset(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
             taxi_out(game, set, ctx, false);
         }
         StartKind::Runway => {
-            let (lat, lon) = ap.geo_of(r.threshold(end) + r.dir(end) * 20.0);
+            // in multiplayer, spaced down the runway: 20 m past the threshold plus 80 m a slot
+            let along = 20.0 + 80.0 * (game.slot % 4) as f64;
+            let (lat, lon) = ap.geo_of(r.threshold(end) + r.dir(end) * along.min(r.length * 0.3));
             let surf = Surface { h: ground, under: Under::Pavement(Pave::Runway), airport: Some(ai), runway: Some(rw) };
             *ctx.sim = Sim::parked(ac, lat, lon, ground, r.heading_deg(end), surf);
             game.atc = Atc::Cleared;
@@ -346,8 +420,10 @@ pub fn reset(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
         }
         StartKind::Approach => {
             // land the way you'd take off: into the wind
-            let (lat, lon) = plan::on_centreline(ap, rw, end, FINAL_DIST);
-            let alt = ap.elev + PAVE_H + ac.gear_h + FINAL_DIST * plan::GLIDE_DEG.to_radians().tan();
+            // in multiplayer, 2.5 km further out a slot, so pilots fly the approach in trail
+            let dist = FINAL_DIST + 2500.0 * (game.slot % 6) as f64;
+            let (lat, lon) = plan::on_centreline(ap, rw, end, dist);
+            let alt = ap.elev + PAVE_H + ac.gear_h + dist * plan::GLIDE_DEG.to_radians().tan();
             let glide = plan::GLIDE_DEG.to_radians();
             let speed = ac.approach_kt / KT;
             // gear down, landing flaps, nose at the alpha for the approach speed, power for the glide path
@@ -474,7 +550,11 @@ pub fn tower_call(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
             Some(p) if p.dest == i => format!("runway {}", set.list[i].runways[p.arr.0].ends[p.arr.1].ident),
             _ => "any runway".into(),
         };
-        game.radio(tower(set, i), format!("{CALLSIGN}, {ty}, cleared to land {rwy}. Wind calm."), t);
+        let msg = match game.others.iter().find(|o| o.on_ground && matches!(set.pavement(o.lat, o.lon), Some((a, Pave::Runway)) if a == i)) {
+            Some(o) => format!("{CALLSIGN}, {ty}, continue approach, {} is on the runway. Be ready to go around.", o.name),
+            None => format!("{CALLSIGN}, {ty}, cleared to land {rwy}. Wind calm."),
+        };
+        game.radio(tower(set, i), msg, t);
         return;
     }
     if game.atc == Atc::TaxiOut && in_hold_zone(game, set, &ctx.sim) {
@@ -494,6 +574,11 @@ pub fn tower_call(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
     }
     let dep_name = |game: &Game| game.dep.map(|d| set.list[d.airport].runways[d.runway].ends[d.end].ident.clone()).unwrap_or_default();
     if game.atc == Atc::TaxiOut && in_hold_zone(game, set, &ctx.sim) {
+        if let Some(why) = runway_traffic(set, site, &game.others) {
+            let n = dep_name(game);
+            game.radio(tower(set, site), format!("{CALLSIGN}, hold short runway {n}, {why}. Call again when it's clear."), t);
+            return;
+        }
         game.atc = Atc::Cleared;
         game.cleared = true;
         let n = dep_name(game);
@@ -531,6 +616,8 @@ fn landing_score(game: &mut Game, set: &AirportSet) -> String {
         save_json("bests.json", &game.bests);
         note = " New best here.";
     }
+    game.scores_out.push((ap.ident.clone(), score, fpm));
+    game.outbox.push(format!("landed at {} in the {}: score {score}, {fpm} ft/min", ap.ident, game.aircraft().short));
     format!("{grade} at {}: {fpm} ft/min, {:.1} m off the centerline. Score {score}.{note}", short_name(&ap.name), td.off)
 }
 
@@ -601,6 +688,32 @@ pub fn start_flight(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
     }
 }
 
+/// Fly from the menu: straight away once the world is loaded, otherwise via the loading screen (the loader in
+/// boot.rs calls `start_flight` when the ground under the start is in).
+pub fn fly(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
+    if set.list.is_empty() {
+        game.notice("No airports yet: run tools/airports/airports.py after making the terrain tiles");
+        return;
+    }
+    match game.world {
+        World::Ready => {
+            // the terrain there isn't loaded in detail yet: via the loading screen again
+            reset(game, set, ctx);
+            let g = ctx.sim.geo();
+            if ctx.cache.detail_at(g.lat, g.lon).unwrap_or(0) >= 10 {
+                start_flight(game, set, ctx);
+            } else {
+                game.world = World::Loading(None);
+            }
+        }
+        World::Unloaded => {
+            reset(game, set, ctx);
+            game.world = World::Loading(None);
+        }
+        World::Loading(_) => {}
+    }
+}
+
 pub fn open_menu(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
     game.efb_open = false;
     game.resumable = game.screen == Screen::Flying && !ctx.sim.crashed;
@@ -627,6 +740,9 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, mut game: ResMut<Game>, mut ctx: StartC
     }
     match game.screen {
         Screen::Menu => {
+            if matches!(game.world, World::Loading(_)) {
+                return;
+            }
             let order = menu_order(set);
             let pos = order.iter().position(|&i| i == game.sel).unwrap_or(0);
             let step = |d: i32| order[((pos as i32 + d).rem_euclid(order.len() as i32)) as usize];
@@ -651,7 +767,7 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, mut game: ResMut<Game>, mut ctx: StartC
                 reset(&mut game, set, &mut ctx);
             }
             if keys.just_pressed(Enter) {
-                start_flight(&mut game, set, &mut ctx);
+                fly(&mut game, set, &mut ctx);
             } else if keys.just_pressed(Escape) && game.resumable {
                 game.screen = Screen::Flying;
                 game.resumable = false;
@@ -739,6 +855,7 @@ fn events(mut game: ResMut<Game>, mut ctx: StartCtx) {
     for ev in evs {
         match ev {
             SimEvent::Crash(why) => {
+                game.outbox.push(format!("crashed: {}", why.trim_end_matches('.')));
                 game.efb_open = false;
                 game.screen = Screen::Card;
                 game.card = Some(Card { title: "Crashed".into(), text: format!("{why} Press R or Fly again to retry, or pick another airport."), good: false });
@@ -1017,6 +1134,9 @@ pub fn warning(game: &Game, sim: &Sim, cache: &TileCache) -> (String, &'static s
         if let Some((t, h)) = w {
             return (t, h);
         }
+        if let Some(t) = &game.traffic {
+            return (t.clone(), "TRAFFIC");
+        }
     } else if !sim.surf.on_runway() && s.speed > 16.0 {
         return ("Taxi slower, under 30 kt.".into(), "");
     }
@@ -1037,6 +1157,19 @@ mod tests {
         assert!(std::ptr::eq(aircraft::by_id(&old.aircraft), &aircraft::F18));
         assert_eq!(best_key(&aircraft::F18, "KSFO"), "KSFO");
         assert_eq!(best_key(&aircraft::C172, "KSFO"), "c172s:KSFO");
+    }
+
+    #[test]
+    fn tower_sees_traffic_on_the_runway_and_on_final() {
+        let set = AirportSet::parse(br#"{"format":1,"airports":[{"ident":"KTST","name":"Test Field","lat":37.6,"lon":-122.3,"elev":5.0,
+            "runways":[{"width":45.0,"ends":[{"ident":"09","lat":37.6,"lon":-122.31,"disp":0.0},{"ident":"27","lat":37.6,"lon":-122.29,"disp":0.0}]}]}]}"#)
+            .unwrap();
+        let o = |lat: f64, lon: f64, alt: f64, vs: f64, on_ground: bool| Other { name: "Goose".into(), lat, lon, alt, vs, on_ground };
+        assert_eq!(runway_traffic(&set, 0, &[]), None);
+        assert!(runway_traffic(&set, 0, &[o(37.6, -122.3, 5.0, 0.0, true)]).unwrap().contains("on the runway"));
+        assert!(runway_traffic(&set, 0, &[o(37.6, -122.34, 200.0, -3.0, false)]).unwrap().contains("on final"));
+        assert_eq!(runway_traffic(&set, 0, &[o(37.6, -122.34, 2000.0, 0.0, false)]), None, "high overhead");
+        assert_eq!(runway_traffic(&set, 0, &[o(37.61, -122.3, 5.0, 0.0, true)]), None, "parked off the runway");
     }
 
     #[test]

@@ -51,6 +51,10 @@ pub struct CameraView {
     pub height_px: f32,
 }
 
+/// Another aircraft to watch instead of our own (multiplayer spectating); `None` follows ours.
+#[derive(Resource, Default)]
+pub struct Spectate(pub Option<Entity>);
+
 #[derive(Resource)]
 struct Chase {
     heading: f64,
@@ -73,6 +77,7 @@ impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
         let pos = app.world().resource::<Focus>().0;
         app.insert_resource(CameraView { ecef: pos, target: pos, up: DVec3::Z, fov_y: FOV_DEG.to_radians(), height_px: 900.0 })
+            .init_resource::<Spectate>()
             .insert_resource(Chase { heading: 0.0, climb: 0.0, init: true, free: false, yaw: 0.0, pitch: 0.2, dist: CHASE_DIST, off: DVec3::ZERO, last: pos, clicked: -1.0 })
             .add_systems(Startup, spawn_camera)
             .add_systems(Update, mouse.in_set(Frame::Input))
@@ -102,7 +107,8 @@ fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 
     commands.spawn((
         Camera3d::default(),
-        Camera { order: -1, ..default() },
+        // off until the world loads (boot.rs): the game opens on the menu alone
+        Camera { order: -1, is_active: false, ..default() },
         RenderTarget::Image(image.into()),
         Projection::Perspective(PerspectiveProjection { fov: FOV_DEG.to_radians(), near: 0.3, far: 2.0e7, ..default() }),
         AtmosphereSettings { aerial_view_lut_max_distance: 1.5e5, ..default() },
@@ -157,16 +163,30 @@ fn mouse(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn follow(
     player: Option<Single<&Pose, With<Player>>>,
+    poses: Query<&Pose>,
+    spectate: Res<Spectate>,
     sim: Res<Sim>,
     cache: Res<TileCache>,
     time: Res<Time>,
     mut chase: ResMut<Chase>,
     mut view: ResMut<CameraView>,
+    mut focus: ResMut<crate::origin::Focus>,
 ) {
-    let Some(pose) = player else { return };
+    let watched = spectate.0.and_then(|e| poses.get(e).ok());
+    let Some(pose) = watched.or(player.as_deref().copied()) else { return };
+    let pose = *pose;
     let dt = time.delta_secs_f64();
+    // someone else's aircraft: its velocity from how far it moved, and the terrain and origin follow it
+    let v_ecef = if watched.is_some() {
+        focus.0 = pose.pos;
+        if dt > 0.0 { (pose.pos - chase.last) / dt } else { DVec3::ZERO }
+    } else {
+        sim.v
+    };
+    let crashed = watched.is_none() && sim.crashed;
     if pose.pos.distance(chase.last) > 300.0 {
         chase.init = true;
         chase.free = false;
@@ -175,7 +195,7 @@ fn follow(
     let g = geo::from_ecef(pose.pos);
     let m = geo::ecef_to_local(g.lat, g.lon);
     let to_ecef = m.transpose();
-    let v = m * sim.v;
+    let v = m * v_ecef;
     let q_local = DQuat::from_mat3(&m) * pose.q;
 
     // where the chase camera points: the direction of travel, eased
@@ -183,7 +203,7 @@ fn follow(
     let mut hdg = (-fwd.x).atan2(-fwd.z); // three.js yaw sense: 0 north, positive toward -X
     let mut climb = 0.0;
     let (h, sp) = ((v.x * v.x + v.z * v.z).sqrt(), v.length());
-    if !sim.crashed && sp > 1.0 {
+    if !crashed && sp > 1.0 {
         hdg = if h > 12.0 && h > sp * 0.25 { (-v.x).atan2(-v.z) } else { chase.heading };
         climb = (v.y / sp.max(1.0)).clamp(-1.0, 1.0).asin().clamp(-0.6, 0.6);
     }

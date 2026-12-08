@@ -5,7 +5,6 @@
 use bevy::math::{DQuat, DVec3};
 use bevy::prelude::*;
 
-use crate::aircraft::Class;
 use crate::sim::Sim;
 
 /// Interpolated render pose for this frame: ECEF position and attitude (body -> ECEF).
@@ -36,9 +35,8 @@ pub struct Anim {
 impl Anim {
     pub fn from_sim(sim: &Sim) -> Self {
         let s = &sim.fs;
-        // until each type has its own model (glTF), the props fly the jet model without a jet exhaust
-        let jet = s.ac.class == Class::Jet;
-        let thrust = if sim.crashed || !jet { 0.0 } else { s.throttle as f32 };
+        // jets show it as exhaust glow, props as propeller speed; a wreck shows neither
+        let thrust = if sim.crashed { 0.0 } else { s.throttle as f32 };
         let burner = if s.ac.afterburner() { ((thrust - 0.9) / 0.1).max(0.0) } else { 0.0 };
         Self {
             elev: s.elev as f32,
@@ -79,8 +77,9 @@ mod tests {
     }
 
     #[test]
-    fn no_exhaust_for_props_or_wrecks() {
-        assert_eq!(Anim::from_sim(&sim(&C172, 1.0)).thrust, 0.0);
+    fn props_turn_with_throttle_and_wrecks_stop() {
+        assert_eq!(Anim::from_sim(&sim(&C172, 1.0)).thrust, 1.0);
+        assert_eq!(Anim::from_sim(&sim(&C172, 1.0)).burner, 0.0);
         let mut s = sim(&F18, 1.0);
         s.crashed = true;
         let a = Anim::from_sim(&s);

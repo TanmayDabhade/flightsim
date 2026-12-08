@@ -479,6 +479,8 @@ fn draw_map(
     map: Option<Res<Basemap>>,
     mut efb: ResMut<Efb>,
     mut images: ResMut<Assets<Image>>,
+    net: Res<crate::net::Net>,
+    remotes: Query<(&crate::net::Remote, &crate::craft::Pose, &Visibility)>,
 ) {
     if !game.efb_open || game.screen != Screen::Flying {
         return;
@@ -549,6 +551,19 @@ fn draw_map(
             })
             .collect();
         cv.dashed(&q, 3.0, hex(0x3cff7a, 255), 8.0, 6.0);
+    }
+    // other pilots: a cyan diamond with name and altitude
+    for (r, pose, vis) in &remotes {
+        if *vis == Visibility::Hidden {
+            continue;
+        }
+        let o = geo::from_ecef(pose.pos);
+        let q = px(o.lat, o.lon);
+        if q.x < 0.0 || q.y < 0.0 || q.x > w || q.y > h {
+            continue;
+        }
+        cv.fill_poly(&[q + Vec2::new(0.0, -6.0), q + Vec2::new(6.0, 0.0), q + Vec2::new(0.0, 6.0), q + Vec2::new(-6.0, 0.0)], hex(0x5ec8ff, 255));
+        labels.push((q + Vec2::new(9.0, -8.0), format!("{} {:.0} ft", net.name_of(r.id), o.h * 3.280_84), SKY));
     }
     let hd = sim.heading_deg().to_radians() as f32;
     let rot = |v: Vec2| Vec2::new(v.x * hd.cos() - v.y * hd.sin(), v.x * hd.sin() + v.y * hd.cos()) + Vec2::new(cx, cy);
