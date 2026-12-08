@@ -644,11 +644,22 @@ pub fn fly(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
         game.notice("No airports yet: run tools/airports/airports.py after making the terrain tiles");
         return;
     }
-    if game.world == World::Ready {
-        start_flight(game, set, ctx);
-    } else if game.world == World::Unloaded {
-        reset(game, set, ctx);
-        game.world = World::Loading(None);
+    match game.world {
+        World::Ready => {
+            // the terrain there isn't loaded in detail yet: via the loading screen again
+            reset(game, set, ctx);
+            let g = ctx.sim.geo();
+            if ctx.cache.detail_at(g.lat, g.lon).unwrap_or(0) >= 10 {
+                start_flight(game, set, ctx);
+            } else {
+                game.world = World::Loading(None);
+            }
+        }
+        World::Unloaded => {
+            reset(game, set, ctx);
+            game.world = World::Loading(None);
+        }
+        World::Loading(_) => {}
     }
 }
 

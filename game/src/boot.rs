@@ -75,6 +75,7 @@ fn load(
     time: Res<Time<Real>>,
     mut cams: Query<&mut Camera, With<Camera3d>>,
     mut settled: Local<u32>,
+    mut models: Local<bool>,
 ) {
     let now = time.elapsed_secs_f64();
     let on = game.world != World::Unloaded;
@@ -85,8 +86,11 @@ fn load(
     }
     let World::Loading(since) = game.world else { return };
     let Some(t0) = since else {
-        // first frame of loading: make the airport models once
-        commands.run_system_cached(crate::airports::spawn);
+        // first frame of loading: make the airport models (once per run)
+        if !*models {
+            *models = true;
+            commands.run_system_cached(crate::airports::spawn);
+        }
         game.world = World::Loading(Some(now));
         *settled = 0;
         return;

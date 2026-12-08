@@ -125,6 +125,17 @@ impl TileCache {
         Some((best, (lon - b.w) / (b.e - b.w), (b.n - lat) / (b.n - b.s)))
     }
 
+    /// Level of the most detailed tile loaded under a point.
+    pub fn detail_at(&self, lat: f64, lon: f64) -> Option<u8> {
+        let root = TileKey::containing(lat, lon, 0);
+        self.ready(root)?;
+        let mut z = 0;
+        while self.ready(TileKey::containing(lat, lon, z + 1)).is_some() {
+            z += 1;
+        }
+        Some(z as u8)
+    }
+
     /// Tiles ready and tiles still loading.
     pub fn stats(&self) -> (usize, usize) {
         let loading = self.entries.values().filter(|e| matches!(e.slot, Slot::Loading(_))).count();
