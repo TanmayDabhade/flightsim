@@ -159,7 +159,7 @@ impl Sim {
         geo::from_ecef(self.pos).h - self.fs.ac.gear_h - self.surf.h
     }
 
-    fn crash(&mut self, why: &str) {
+    pub fn crash(&mut self, why: &str) {
         self.crashed = true;
         self.rollout = false;
         self.fs.speed = 0.0;

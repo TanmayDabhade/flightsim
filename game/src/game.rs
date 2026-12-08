@@ -172,6 +172,8 @@ pub struct Game {
     /// Our multiplayer pilot id (0 alone or hosting): spreads start positions so pilots don't spawn inside each
     /// other.
     pub slot: u16,
+    /// Lines for the other pilots (landings, crashes); the network sends them as chat, or drops them alone.
+    pub outbox: Vec<String>,
 }
 
 impl Game {
@@ -281,6 +283,7 @@ impl Plugin for GamePlugin {
             efb_open: false,
             world: World::Unloaded,
             slot: 0,
+            outbox: vec![],
         })
         .add_systems(Startup, setup)
         .add_systems(Update, (keys.in_set(Frame::Input), (events, watch).chain().after(Frame::Input).before(Frame::Follow)));
@@ -563,6 +566,7 @@ fn landing_score(game: &mut Game, set: &AirportSet) -> String {
         save_json("bests.json", &game.bests);
         note = " New best here.";
     }
+    game.outbox.push(format!("landed at {} in the {}: score {score}, {fpm} ft/min", ap.ident, game.aircraft().short));
     format!("{grade} at {}: {fpm} ft/min, {:.1} m off the centerline. Score {score}.{note}", short_name(&ap.name), td.off)
 }
 
@@ -789,6 +793,7 @@ fn events(mut game: ResMut<Game>, mut ctx: StartCtx) {
     for ev in evs {
         match ev {
             SimEvent::Crash(why) => {
+                game.outbox.push(format!("crashed: {}", why.trim_end_matches('.')));
                 game.efb_open = false;
                 game.screen = Screen::Card;
                 game.card = Some(Card { title: "Crashed".into(), text: format!("{why} Press R or Fly again to retry, or pick another airport."), good: false });

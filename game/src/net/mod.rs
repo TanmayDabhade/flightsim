@@ -209,7 +209,7 @@ impl Plugin for NetPlugin {
         })
         .add_plugins((lan::LanPlugin, entry::EntryPlugin, panel::PanelPlugin))
         .add_systems(Update, pump.after(Frame::Input).before(Frame::Follow))
-        .add_systems(Update, follow_remotes.in_set(Frame::Follow))
+        .add_systems(Update, (follow_remotes, collide).chain().in_set(Frame::Follow))
         .add_systems(Update, tags.after(Frame::Place))
         .add_systems(Last, goodbye);
     }
@@ -242,6 +242,15 @@ fn pump(
         game.slot = slot;
     }
     let mut local: Vec<Msg> = vec![];
+
+    // landings and crashes, as chat
+    let said: Vec<String> = game.outbox.drain(..).collect();
+    if net.request.is_none()
+        && net.my_id().is_some()
+        && let Some(s) = said.into_iter().last()
+    {
+        net.request = Some(Request::Chat(s));
+    }
 
     // requested changes
     if let Some(req) = net.request.take() {
@@ -308,7 +317,7 @@ fn pump(
     }
 
     // incoming
-    let mut buf = [0u8; 2048];
+    let mut buf = [0u8; proto::MAX_DATAGRAM * 2];
     loop {
         let Some(sock) = &net.socket else { break };
         let (n, from) = match sock.recv_from(&mut buf) {
@@ -544,6 +553,37 @@ fn follow_remotes(time: Res<Time<Real>>, mut q: Query<(&Remote, &mut Pose, &mut 
     }
 }
 
+/// Two aircraft closer than this (m, centre to centre) have hit each other. About a wingspan.
+pub const COLLIDE_M: f64 = 11.0;
+
+/// Whether a moving aircraft at `a` hits one at `b`: close enough, and not both sitting still (parked side by
+/// side on an apron is fine).
+pub fn collides(a: bevy::math::DVec3, b: bevy::math::DVec3, speed_a: f64, speed_b: f64) -> bool {
+    (a - b).length() < COLLIDE_M && speed_a.max(speed_b) > 3.0
+}
+
+/// Each game checks its own aircraft against the others' drawn positions; both sides see the same picture
+/// to within the smoothing delay, so both crash.
+fn collide(net: Res<Net>, game: Res<Game>, mut sim: ResMut<Sim>, q: Query<(&Remote, &Pose, &Visibility)>) {
+    if game.screen != Screen::Flying || sim.crashed || !net.active() {
+        return;
+    }
+    for (r, pose, vis) in &q {
+        if *vis == Visibility::Hidden {
+            continue;
+        }
+        let other = r.track.latest().map_or(0.0, |s| s.vel.length());
+        if r.track.latest().is_some_and(|s| s.flags & proto::FLAG_CRASHED != 0) {
+            continue;
+        }
+        if collides(sim.pos, pose.pos, sim.v.length(), other) {
+            let who = net.name_of(r.id);
+            sim.crash(&format!("Collided with {who}."));
+            return;
+        }
+    }
+}
+
 /// Name tags over the others, with their distance; hidden behind us and past 40 km.
 fn tags(
     net: Res<Net>,
@@ -636,6 +676,15 @@ mod tests {
         assert_eq!(resolve(" 127.0.0.1 "), Some(SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT))));
         assert!(resolve("localhost").is_some());
         assert_eq!(resolve(""), None);
+    }
+
+    #[test]
+    fn collisions_need_closeness_and_motion() {
+        use bevy::math::DVec3;
+        let a = DVec3::new(6.4e6, 0.0, 0.0);
+        assert!(collides(a, a + DVec3::Y * 5.0, 50.0, 0.0));
+        assert!(!collides(a, a + DVec3::Y * 5.0, 0.0, 0.0), "parked side by side");
+        assert!(!collides(a, a + DVec3::Y * 30.0, 200.0, 200.0));
     }
 
     #[test]

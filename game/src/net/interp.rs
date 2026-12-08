@@ -29,10 +29,8 @@ pub struct Track {
 pub struct Sample {
     pub pos: DVec3,
     pub q: DQuat,
-    pub vel: DVec3,
     pub anim: Anim,
     pub flags: u8,
-    pub aircraft: u8,
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -100,7 +98,7 @@ impl Track {
         let t = now - off - DELAY;
         let last = self.snaps.back()?;
         let first = self.snaps.front()?;
-        let out = |pos, q, anim, s: &Snap| Sample { pos, q, vel: s.vel, anim, flags: s.flags, aircraft: s.aircraft };
+        let out = |pos, q, anim, s: &Snap| Sample { pos, q, anim, flags: s.flags };
         if t >= last.t {
             let dt = (t - last.t).min(MAX_EXTRAPOLATE);
             return Some(out(last.pos + last.vel * dt, last.q, last.anim, last));
