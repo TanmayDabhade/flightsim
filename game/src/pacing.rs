@@ -8,7 +8,7 @@ use std::time::Duration;
 use bevy::prelude::*;
 use bevy::winit::{UpdateMode, WinitSettings};
 
-use crate::game::{Game, Screen};
+use crate::game::{Game, Screen, World};
 
 pub struct PacingPlugin;
 
@@ -26,10 +26,12 @@ pub fn pacing(screen: Screen) -> WinitSettings {
     WinitSettings { focused_mode: focused, unfocused_mode: UpdateMode::reactive_low_power(Duration::from_secs_f64(0.1)) }
 }
 
-fn pace(game: Res<Game>, mut winit: ResMut<WinitSettings>, mut last: Local<Option<Screen>>) {
-    if *last != Some(game.screen) {
-        *last = Some(game.screen);
-        *winit = pacing(game.screen);
+fn pace(game: Res<Game>, mut winit: ResMut<WinitSettings>, mut last: Local<Option<(Screen, bool)>>) {
+    // loading streams tiles as fast as it can
+    let loading = matches!(game.world, World::Loading(_));
+    if *last != Some((game.screen, loading)) {
+        *last = Some((game.screen, loading));
+        *winit = if loading { pacing(Screen::Flying) } else { pacing(game.screen) };
     }
 }
 

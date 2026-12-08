@@ -7,7 +7,7 @@ use bevy::prelude::*;
 use crate::aircraft;
 use crate::airports::{AirportSet, Airports};
 use crate::canvas::{airport_diagram, Canvas};
-use crate::game::{self, best_key, menu_order, short_name, Game, Screen, StartCtx, StartKind};
+use crate::game::{self, best_key, menu_order, short_name, Game, Screen, StartCtx, StartKind, World};
 use crate::ui::{self, button, glass, text, Fonts, AMBER, DIM, EDGE, INK, OK, SKY, WARN};
 
 const DIAGRAM: (usize, usize) = (480, 300);
@@ -208,7 +208,7 @@ fn t_line(p: &mut ChildSpawnerCommands, f: &Fonts, s: String, c: Color) {
 }
 
 fn press(q: Query<(&Interaction, &MenuBtn), Changed<Interaction>>, mut game: ResMut<Game>, mut ctx: StartCtx) {
-    if game.screen != Screen::Menu {
+    if game.screen != Screen::Menu || matches!(game.world, World::Loading(_)) {
         return;
     }
     let airports = ctx.airports.0.clone();
@@ -249,7 +249,7 @@ fn press(q: Query<(&Interaction, &MenuBtn), Changed<Interaction>>, mut game: Res
                 let v = game.settings.sens + 0.05;
                 game.set_sens(v, false);
             }
-            MenuBtn::Fly => game::start_flight(&mut game, set, &mut ctx),
+            MenuBtn::Fly => game::fly(&mut game, set, &mut ctx),
         }
     }
 }
@@ -282,7 +282,7 @@ fn sync(
 ) {
     let vis = |on: bool| if on { Visibility::Visible } else { Visibility::Hidden };
     for mut v in &mut menu {
-        v.set_if_neq(vis(game.screen == Screen::Menu));
+        v.set_if_neq(vis(game.screen == Screen::Menu && !matches!(game.world, World::Loading(_))));
     }
     for mut v in &mut card {
         v.set_if_neq(vis(game.screen == Screen::Card));

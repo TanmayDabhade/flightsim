@@ -915,11 +915,13 @@ pub struct AirportsPlugin;
 
 impl Plugin for AirportsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, spawn);
+        // the models are made when the world loads (boot.rs), not at startup
+        let _ = app;
     }
 }
 
-fn spawn(mut commands: Commands, airports: Res<Airports>, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>) {
+/// Build and place every airport's models. Run once, by the loader.
+pub fn spawn(mut commands: Commands, airports: Res<Airports>, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>) {
     let surface = |rough: f32| StandardMaterial {
         base_color: Color::WHITE,
         perceptual_roughness: rough,

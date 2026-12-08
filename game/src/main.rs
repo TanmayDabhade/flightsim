@@ -3,6 +3,7 @@
 
 mod aircraft;
 mod airports;
+mod boot;
 mod camera;
 mod canvas;
 mod craft;
@@ -68,6 +69,7 @@ fn main() {
             sound::SoundPlugin,
             pacing::PacingPlugin,
             net::NetPlugin { args },
+            boot::BootPlugin,
         ))
         .run();
 }

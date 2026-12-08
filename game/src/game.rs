@@ -31,6 +31,16 @@ pub enum Screen {
     Card,
 }
 
+/// The 3-D world (terrain streaming, airport models, the rendered view) waits until the first flight: the game
+/// opens on the menu alone, and the world loads behind a loading screen once there's a place to load.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum World {
+    Unloaded,
+    /// Since this many seconds (real time); `None` until the loader has seen it.
+    Loading(Option<f64>),
+    Ready,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartKind {
     Parking,
@@ -158,6 +168,7 @@ pub struct Game {
     pub show_keys: bool,
     pub muted: bool,
     pub efb_open: bool,
+    pub world: World,
 }
 
 impl Game {
@@ -265,6 +276,7 @@ impl Plugin for GamePlugin {
             show_keys: true,
             muted: false,
             efb_open: false,
+            world: World::Unloaded,
         })
         .add_systems(Startup, setup)
         .add_systems(Update, (keys.in_set(Frame::Input), (events, watch).chain().after(Frame::Input).before(Frame::Follow)));
@@ -610,6 +622,21 @@ pub fn start_flight(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
     }
 }
 
+/// Fly from the menu: straight away once the world is loaded, otherwise via the loading screen (the loader in
+/// boot.rs calls `start_flight` when the ground under the start is in).
+pub fn fly(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
+    if set.list.is_empty() {
+        game.notice("No airports yet: run tools/airports/airports.py after making the terrain tiles");
+        return;
+    }
+    if game.world == World::Ready {
+        start_flight(game, set, ctx);
+    } else if game.world == World::Unloaded {
+        reset(game, set, ctx);
+        game.world = World::Loading(None);
+    }
+}
+
 pub fn open_menu(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
     game.efb_open = false;
     game.resumable = game.screen == Screen::Flying && !ctx.sim.crashed;
@@ -636,6 +663,9 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, mut game: ResMut<Game>, mut ctx: StartC
     }
     match game.screen {
         Screen::Menu => {
+            if matches!(game.world, World::Loading(_)) {
+                return;
+            }
             let order = menu_order(set);
             let pos = order.iter().position(|&i| i == game.sel).unwrap_or(0);
             let step = |d: i32| order[((pos as i32 + d).rem_euclid(order.len() as i32)) as usize];
@@ -660,7 +690,7 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, mut game: ResMut<Game>, mut ctx: StartC
                 reset(&mut game, set, &mut ctx);
             }
             if keys.just_pressed(Enter) {
-                start_flight(&mut game, set, &mut ctx);
+                fly(&mut game, set, &mut ctx);
             } else if keys.just_pressed(Escape) && game.resumable {
                 game.screen = Screen::Flying;
                 game.resumable = false;
