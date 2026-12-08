@@ -1,6 +1,8 @@
 //! The single-seat twin-tail carrier fighter, ported from src/jet.js: nose toward -Z, wheels touching y = -1.6.
 //! Control surfaces sit on hinge pivots; gear, hook, flames and lights animate. Any number can be spawned with
 //! `spawn_jet`: each follows its own `Pose` and `Anim` (craft.rs), and they share meshes and materials.
+//! The light aircraft get their own high-wing model (`spawn_prop`); `spawn_craft` picks by class, and our own
+//! aircraft's model is swapped when the type changes.
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -10,6 +12,7 @@ use bevy::prelude::*;
 use crate::geom::{airfoil_surface, cone_z, hemisphere, loft, prism, section, station_at, tube, MeshBuf, Station};
 use crate::craft::{Anim, Player, Pose};
 use crate::origin::{Frame, RenderOrigin};
+use crate::aircraft::Class;
 use crate::sim::Sim;
 
 /// Fuselage stations: z, half-width, top, bottom, centre y, superellipse exponent.
@@ -48,7 +51,13 @@ enum Part {
     Gear,
     Flame { core: bool },
     Strobe,
+    /// A propeller, turning about the aircraft's Z axis faster with more throttle.
+    Prop,
 }
+
+/// Which model an aircraft root carries, so a change of type can swap it.
+#[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Model(pub Class);
 
 /// A pivot's rest rotation; animation rotates about its local X (the hinge line).
 #[derive(Component)]
@@ -105,6 +114,8 @@ struct Mats {
 pub struct JetKit {
     mats: Mats,
     meshes: Vec<Handle<Mesh>>,
+    /// The light aircraft's meshes, shared the same way.
+    prop_meshes: Vec<Handle<Mesh>>,
 }
 
 impl JetKit {
@@ -152,7 +163,7 @@ impl JetKit {
             skin, skin_flat, dark, intake, metal, tyre, hub, strut_m, white, frame, pit, helmet, visor, suit, radome, yellow, glass,
             nav_red, nav_green, nav_white,
         };
-        Self { mats, meshes: vec![] }
+        Self { mats, meshes: vec![], prop_meshes: vec![] }
     }
 }
 
@@ -160,16 +171,167 @@ pub struct JetPlugin;
 
 impl Plugin for JetPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, spawn_player).add_systems(Update, (place, animate).in_set(Frame::Place));
+        app.add_systems(Startup, spawn_player).add_systems(Update, swap_player.before(Frame::Follow)).add_systems(Update, (place, animate).in_set(Frame::Place));
     }
 }
 
 fn spawn_player(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>, sim: Res<Sim>) {
     let mut kit = JetKit::new(&mut mats);
     let (pos, q) = sim.pose(1.0);
-    let e = spawn_jet(&mut commands, &mut meshes, &mut mats, &mut kit, Pose { pos, q }, Anim::from_sim(&sim));
+    let e = spawn_craft(&mut commands, &mut meshes, &mut mats, &mut kit, sim.fs.ac.class, Pose { pos, q }, Anim::from_sim(&sim));
     commands.entity(e).insert(Player);
     commands.insert_resource(kit);
+}
+
+/// The model for an aircraft class.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_craft(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut Assets<StandardMaterial>, kit: &mut JetKit, class: Class, pose: Pose, anim: Anim) -> Entity {
+    let e = match class {
+        Class::Jet => spawn_jet(commands, meshes, mats, kit, pose, anim),
+        Class::Prop => spawn_prop(commands, meshes, mats, kit, pose, anim),
+    };
+    commands.entity(e).insert(Model(class));
+    e
+}
+
+/// A different type chosen: swap our aircraft's model.
+fn swap_player(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    kit: Option<ResMut<JetKit>>,
+    sim: Res<Sim>,
+    player: Query<(Entity, &Model), With<Player>>,
+) {
+    let Some(mut kit) = kit else { return };
+    let want = sim.fs.ac.class;
+    for (e, m) in &player {
+        if m.0 != want {
+            commands.entity(e).despawn();
+            let (pos, q) = sim.pose(1.0);
+            let n = spawn_craft(&mut commands, &mut meshes, &mut mats, &mut kit, want, Pose { pos, q }, Anim::from_sim(&sim));
+            commands.entity(n).insert(Player);
+        }
+    }
+}
+
+/// A high-wing single-engine light aircraft (a generic trainer): nose toward -Z, wheels touching y = -1.6 like
+/// the jet, fixed tricycle gear, wing struts, a two-blade propeller, and the same moving surfaces.
+pub fn spawn_prop(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut Assets<StandardMaterial>, kit: &mut JetKit, pose: Pose, anim: Anim) -> Entity {
+    let Mats { white, dark, tyre, hub, strut_m, glass, nav_red, nav_green, nav_white, metal, .. } = kit.mats.clone();
+    // the exhaust materials the animation expects; a prop has no flame, so these are never seen
+    let dummy = mats.add(StandardMaterial::default());
+    let stripe = mats.add(StandardMaterial { base_color: hex(0x1f4e8c), perceptual_roughness: 0.5, double_sided: true, cull_mode: None, ..default() });
+    let root = commands
+        .spawn((
+            JetRoot,
+            pose,
+            anim,
+            Glow { burner: dummy.clone(), flame_outer: dummy.clone(), flame_core: dummy, shown: None },
+            Transform::default(),
+            Visibility::default(),
+        ))
+        .id();
+    let mut b = Builder { commands, meshes, shared: &mut kit.prop_meshes, next: 0, root };
+
+    /* fuselage: cowling, cabin, tapering tail cone */
+    const PFUS: [[f32; 6]; 10] = [
+        [-3.9, 0.08, 0.08, 0.08, -0.35, 2.0],
+        [-3.7, 0.38, 0.36, 0.38, -0.35, 2.4],
+        [-3.2, 0.5, 0.48, 0.52, -0.32, 2.8],
+        [-2.4, 0.56, 0.62, 0.6, -0.28, 3.2],
+        [-1.6, 0.6, 1.0, 0.62, -0.25, 3.5],
+        [-0.4, 0.6, 1.03, 0.62, -0.25, 3.5],
+        [0.6, 0.55, 0.88, 0.58, -0.25, 3.2],
+        [1.8, 0.36, 0.58, 0.42, -0.15, 2.8],
+        [3.2, 0.18, 0.36, 0.22, 0.0, 2.4],
+        [4.3, 0.07, 0.24, 0.1, 0.1, 2.2],
+    ];
+    b.buf(root, loft(&PFUS.map(|[z, w, t, bb, yc, n]| section(z, w, t, bb, yc, n, 32)), true, true), &white);
+    // cabin glazing: a slightly larger shell over the upper cabin
+    let glaze: Vec<Vec<Vec3>> = [[-1.75, 0.5, 0.2], [-1.5, 0.61, 0.62], [-0.5, 0.615, 0.7], [0.5, 0.56, 0.5], [0.9, 0.45, 0.2]]
+        .iter()
+        .map(|&[z, w, t]| section(z, w, t, 0.01, 0.12, 3.0, 28).into_iter().filter(|p| p.y >= 0.12).collect::<Vec<_>>())
+        .collect();
+    let n = glaze.iter().map(|r| r.len()).min().unwrap_or(0);
+    if n > 3 {
+        let glaze: Vec<Vec<Vec3>> = glaze.into_iter().map(|r| r[..n].to_vec()).collect();
+        b.buf(root, loft(&glaze, false, false), &glass);
+    }
+    // a stripe down each side
+    for s in [-1.0f32, 1.0] {
+        b.put(root, Cuboid::new(0.01, 0.12, 4.6).into(), &stripe, Transform::from_xyz(s * 0.57, -0.42, 0.3));
+    }
+
+    /* high wing with a touch of dihedral, flaps inboard and ailerons outboard */
+    let wing_y = 0.8;
+    let wing_map = |side: f32| move |s: f32, z: f32, t: f32| Vec3::new(side * s, wing_y + s * 0.03 + t, z);
+    let (wa, wb, wf) = (Station { s: 0.0, le: -1.55, chord: 1.55 }, Station { s: 2.6, le: -1.55, chord: 1.55 }, Station { s: 5.5, le: -1.42, chord: 1.15 });
+    let lerp_st = |a: Station, b2: Station, t: f32, s: f32| Station { s, le: a.le + (b2.le - a.le) * t, chord: a.chord + (b2.chord - a.chord) * t };
+    let wing_at = |s: f32| if s <= wb.s { lerp_st(wa, wb, (s - wa.s) / (wb.s - wa.s), s) } else { lerp_st(wb, wf, (s - wb.s) / (wf.s - wb.s), s) };
+    let (ail_s1, ail_s2, ail_c) = (3.1, 5.2, 0.36);
+    let (flap_s1, flap_s2, flap_c) = (0.65, 2.9, 0.42);
+    let cut = |s: f32, c: f32| { let w = wing_at(s); Station { s, le: w.le, chord: w.chord - c } };
+    let wing_st = [
+        wa, wing_at(flap_s1 - 0.01), cut(flap_s1, flap_c), cut(wb.s, flap_c), cut(flap_s2, flap_c), wing_at(flap_s2 + 0.01),
+        wing_at(ail_s1 - 0.01), cut(ail_s1, ail_c), cut(ail_s2, ail_c), wing_at(ail_s2 + 0.01), wf,
+    ];
+    let surface = |s1: f32, s2: f32, c: f32| -> [Station; 2] {
+        [s1 + 0.005, s2 - 0.005].map(|s| { let w = wing_at(s); Station { s, le: w.le + w.chord - c + 0.02, chord: c - 0.02 } })
+    };
+    for side in [-1.0f32, 1.0] {
+        let map = wing_map(side);
+        b.buf(root, airfoil_surface(&wing_st, 0.12, map), &white);
+        let st = surface(ail_s1, ail_s2, ail_c);
+        b.hinged(root, airfoil_surface(&st, 0.12, map), map(st[0].s, st[0].le, 0.0), map(st[1].s, st[1].le, 0.0), &white, false, Part::Aileron(side));
+        let st = surface(flap_s1, flap_s2, flap_c);
+        b.hinged(root, airfoil_surface(&st, 0.12, map), map(st[0].s, st[0].le, 0.0), map(st[1].s, st[1].le, 0.0), &white, false, Part::Flap);
+        // the strut from the lower fuselage to under the wing
+        b.strut(root, Vec3::new(side * 0.5, -0.82, -0.95), Vec3::new(side * 2.7, wing_y + 2.7 * 0.03 - 0.06, -0.95), 0.04, &strut_m);
+    }
+
+    /* tail: stabiliser with an elevator, fin with a rudder */
+    let stab_map = |side: f32| move |s: f32, z: f32, t: f32| Vec3::new(side * s, 0.12 + t, z);
+    let (sa, sf) = (Station { s: 0.0, le: 3.2, chord: 1.0 }, Station { s: 1.75, le: 3.45, chord: 0.65 });
+    let stab_at = |s: f32| lerp_st(sa, sf, s / sf.s, s);
+    let elev_c = 0.36;
+    for side in [-1.0f32, 1.0] {
+        let map = stab_map(side);
+        let fixed = [0.0, 0.85, 1.75].map(|s| { let w = stab_at(s); Station { s, le: w.le, chord: w.chord - elev_c } });
+        b.buf(root, airfoil_surface(&fixed, 0.1, map), &white);
+        let st = [0.05, 1.7].map(|s| { let w = stab_at(s); Station { s, le: w.le + w.chord - elev_c + 0.02, chord: elev_c - 0.02 } });
+        b.hinged(root, airfoil_surface(&st, 0.1, map), map(st[0].s, st[0].le, 0.0), map(st[1].s, st[1].le, 0.0), &white, false, Part::Stab(0.0));
+    }
+    let fin_map = |s: f32, z: f32, t: f32| Vec3::new(t, 0.2 + s, z);
+    let (fa, ff) = (Station { s: 0.0, le: 2.75, chord: 1.5 }, Station { s: 1.45, le: 3.75, chord: 0.7 });
+    let fin_at = |s: f32| lerp_st(fa, ff, s / ff.s, s);
+    let rud_c = 0.4;
+    let fixed = [0.0, 0.7, 1.45].map(|s| { let w = fin_at(s); Station { s, le: w.le, chord: w.chord - rud_c } });
+    b.buf(root, airfoil_surface(&fixed, 0.1, fin_map), &white);
+    let st = [0.02, 1.43].map(|s| { let w = fin_at(s); Station { s, le: w.le + w.chord - rud_c + 0.02, chord: rud_c - 0.02 } });
+    b.hinged(root, airfoil_surface(&st, 0.1, fin_map), fin_map(st[0].s, st[0].le, 0.0), fin_map(st[1].s, st[1].le, 0.0), &stripe, true, Part::Rudder);
+
+    /* fixed tricycle gear: wheels touch y = -1.6 */
+    for s in [-1.0f32, 1.0] {
+        b.strut(root, Vec3::new(s * 0.45, -0.85, -0.35), Vec3::new(s * 1.15, -1.3, -0.35), 0.05, &strut_m);
+        b.wheel(root, Vec3::new(s * 1.2, -1.3, -0.35), 0.3, 0.16, &tyre, &hub);
+    }
+    b.strut(root, Vec3::new(0.0, -0.75, -3.0), Vec3::new(0.0, -1.32, -3.05), 0.045, &strut_m);
+    b.wheel(root, Vec3::new(0.0, -1.32, -3.05), 0.28, 0.13, &tyre, &hub);
+
+    /* propeller: spinner and two blades on a hub that turns */
+    let prop = b.commands.spawn((Transform::from_xyz(0.0, -0.35, -3.95), Visibility::default(), ChildOf(root), Hinge(Quat::IDENTITY), Part::Prop, PartOf(root))).id();
+    b.put(prop, Sphere::new(0.16).mesh().uv(12, 8), &metal, Transform::from_scale(Vec3::new(1.0, 1.0, 1.6)));
+    for s in [-1.0f32, 1.0] {
+        b.put(prop, Cuboid::new(0.13, 0.9, 0.035).into(), &dark, Transform::from_xyz(0.0, s * 0.5, -0.02).with_rotation(Quat::from_rotation_y(s * 0.25)));
+    }
+
+    /* navigation lights: red left tip, green right tip, white tail */
+    for (p, m) in [(Vec3::new(-5.55, wing_y + 0.17, -0.9), &nav_red), (Vec3::new(5.55, wing_y + 0.17, -0.9), &nav_green), (Vec3::new(0.0, 0.3, 4.35), &nav_white)] {
+        let e = b.put(root, Sphere::new(0.05).mesh().uv(8, 6), m, Transform::from_translation(p));
+        b.commands.entity(e).insert(NotShadowCaster);
+    }
+    root
 }
 
 fn hex(c: u32) -> Color {
@@ -472,6 +634,8 @@ fn animate(
                 tf.scale = Vec3::new(w, w, len);
             }
             Part::Strobe => *vis = if strobe { Visibility::Inherited } else { Visibility::Hidden },
+            // idle about 1.5 turns a second, full power about 9: fast enough to blur at a glance
+            Part::Prop => tf.rotation = Quat::from_rotation_z(t * (9.0 + 50.0 * th)),
         }
     }
     for (a, mut glow) in &mut crafts {
@@ -525,5 +689,31 @@ mod tests {
         assert!(g.stale(0.6, 0.0));
         assert!(g.stale(0.6, 0.2));
         assert!(!g.stale(0.6, 0.2));
+    }
+
+    #[test]
+    fn each_class_gets_its_model_and_the_prop_has_a_propeller() {
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        world.insert_resource(Assets::<StandardMaterial>::default());
+        let spawn = |world: &mut World, class: Class| {
+            world
+                .run_system_once(move |mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>| {
+                    let mut kit = JetKit::new(&mut mats);
+                    spawn_craft(&mut commands, &mut meshes, &mut mats, &mut kit, class, Pose { pos: bevy::math::DVec3::ZERO, q: bevy::math::DQuat::IDENTITY }, Anim::default())
+                })
+                .unwrap()
+        };
+        let prop = spawn(&mut world, Class::Prop);
+        let jet = spawn(&mut world, Class::Jet);
+        assert_eq!(world.get::<Model>(prop), Some(&Model(Class::Prop)));
+        assert_eq!(world.get::<Model>(jet), Some(&Model(Class::Jet)));
+        let mut parts = world.query::<(&Part, &PartOf)>();
+        let mut of = |world: &mut World, root: Entity, f: fn(&Part) -> bool| parts.iter(world).filter(|(p, o)| o.0 == root && f(p)).count();
+        assert_eq!(of(&mut world, prop, |p| matches!(p, Part::Prop)), 1);
+        assert_eq!(of(&mut world, prop, |p| matches!(p, Part::Flame { .. })), 0);
+        assert_eq!(of(&mut world, prop, |p| matches!(p, Part::Aileron(_))), 2);
+        assert_eq!(of(&mut world, prop, |p| matches!(p, Part::Rudder)), 1);
+        assert_eq!(of(&mut world, jet, |p| matches!(p, Part::Prop)), 0);
     }
 }

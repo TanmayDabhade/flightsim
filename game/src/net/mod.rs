@@ -29,7 +29,7 @@ use bevy::prelude::*;
 use crate::aircraft;
 use crate::craft::{Anim, Pose};
 use crate::game::{Game, Screen};
-use crate::jet::{spawn_jet, JetKit};
+use crate::jet::{spawn_craft, JetKit, Model};
 use crate::origin::{Frame, RenderOrigin};
 use crate::sim::Sim;
 use interp::Track;
@@ -309,6 +309,7 @@ fn pump(
     mut remotes: Query<(Entity, &mut Remote)>,
     tags: Query<(Entity, &NameTag)>,
     fonts: Res<crate::ui::Fonts>,
+    models: Query<&Model>,
 ) {
     let now = time.elapsed_secs_f64();
     let me = aircraft_index(game.aircraft());
@@ -544,6 +545,17 @@ fn pump(
     for m in local {
         match m {
             Msg::State(s) if Some(s.id) != my_id => {
+                let class = aircraft::ALL[s.aircraft as usize % aircraft::ALL.len()].class;
+                // they changed type: drop the old model, the next state brings the new one
+                if let Some(&e) = ents.get(&s.id)
+                    && models.get(e).is_ok_and(|m| m.0 != class)
+                    && by_id.contains_key(&s.id)
+                {
+                    commands.entity(e).despawn();
+                    by_id.remove(&s.id);
+                    ents.remove(&s.id);
+                    continue;
+                }
                 if let Some(r) = by_id.get_mut(&s.id) {
                     r.track.push(s, now);
                 } else if let Some(kit) = kit.as_deref_mut() {
@@ -552,9 +564,12 @@ fn pump(
                     }
                     let mut track = Track::default();
                     track.push(s, now);
-                    let e = spawn_jet(&mut commands, &mut meshes, &mut mats, kit, Pose { pos: s.pos, q: s.q }, s.anim);
+                    let e = spawn_craft(&mut commands, &mut meshes, &mut mats, kit, class, Pose { pos: s.pos, q: s.q }, s.anim);
                     commands.entity(e).insert((Remote { id: s.id, track }, Visibility::Hidden));
                     ents.insert(s.id, e);
+                    if tags.iter().any(|(_, t)| t.0 == s.id) {
+                        continue;
+                    }
                     commands.spawn((
                         NameTag(s.id),
                         Text::new(net.name_of(s.id)),
