@@ -4,6 +4,7 @@
 //! do no layout work.
 
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::math::DVec3;
 use bevy::math::{DVec2, Vec2};
 use bevy::prelude::*;
 
@@ -378,6 +379,7 @@ fn radar(
     map: Option<Res<Basemap>>,
     mut radar: ResMut<Radar>,
     mut images: ResMut<Assets<Image>>,
+    remotes: Query<(&crate::net::Remote, &crate::craft::Pose, &Visibility)>,
 ) {
     if game.screen == Screen::Menu {
         return;
@@ -458,6 +460,30 @@ fn radar(
             let tri = |a: f32| at + Vec2::new(a.cos(), a.sin()) * 12.0;
             cv.fill_poly(&[tri(ang), tri(ang + 2.4), tri(ang - 2.4)], hex(0xffb547, 255));
         }
+    }
+    // other pilots: a chevron along their heading, white above us and blue below; a dot on the rim when far
+    for (_, pose, vis) in &remotes {
+        if *vis == Visibility::Hidden {
+            continue;
+        }
+        let o = geo::from_ecef(pose.pos);
+        let d = geo::offset_en(g.lat, g.lon, o.lat, o.lon);
+        let col = if o.h >= g.h { hex(0xffffff, 255) } else { hex(0x5ec8ff, 255) };
+        let p = to_px(d);
+        let q = p - Vec2::splat(c);
+        if q.length() > c - 8.0 {
+            let at = Vec2::splat(c) + q.normalize() * (c - 9.0);
+            cv.fill_poly(&[at + Vec2::new(0.0, -4.0), at + Vec2::new(4.0, 0.0), at + Vec2::new(0.0, 4.0), at + Vec2::new(-4.0, 0.0)], col);
+            continue;
+        }
+        let local = geo::ecef_to_local(o.lat, o.lon) * (pose.q * DVec3::NEG_Z);
+        let dir = DVec2::new(local.x, -local.z).normalize_or(DVec2::Y);
+        let side = DVec2::new(dir.y, -dir.x);
+        let k = 1.0 / sc;
+        let tip = to_px(d + dir * 12.0 * k);
+        let l = to_px(d - dir * 8.0 * k - side * 8.0 * k);
+        let r = to_px(d - dir * 8.0 * k + side * 8.0 * k);
+        cv.fill_poly(&[tip, r, p, l], col);
     }
     let jet = [Vec2::new(c, c - 16.0), Vec2::new(c + 11.0, c + 12.0), Vec2::new(c, c + 6.0), Vec2::new(c - 11.0, c + 12.0)];
     cv.fill_poly(&jet, hex(0xffb547, 255));

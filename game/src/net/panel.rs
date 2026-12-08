@@ -6,8 +6,9 @@ use bevy::prelude::*;
 use super::entry::{self, Entry, Field};
 use super::lan::Lan;
 use super::proto::DEFAULT_PORT;
-use super::{Net, Request, Role};
-use crate::game::{Game, Screen};
+use super::{proto, Net, Remote, Request, Role};
+use crate::game::{self, Game, Screen, StartCtx, World};
+use crate::geo;
 use crate::ui::{self, glass, text, Fonts, AMBER, DIM, EDGE, INK, OK, SKY, WARN};
 
 const LAN_SLOTS: usize = 3;
@@ -34,7 +35,7 @@ pub struct PanelPlugin;
 
 impl Plugin for PanelPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (press, sync).chain());
+        app.add_systems(Update, (press, follow_others, sync).chain());
     }
 }
 
@@ -128,6 +129,34 @@ fn press(q: Query<(&Interaction, &NetBtn), Changed<Interaction>>, game: Res<Game
             }
             NetBtn::Leave => net.request = Some(Request::Leave),
         }
+    }
+}
+
+/// Just joined, still in the menu: pick the airport nearest the others (the host first) so we start together.
+fn follow_others(mut net: ResMut<Net>, mut game: ResMut<Game>, mut ctx: StartCtx, remotes: Query<&Remote>) {
+    if net.placed || net.my_id().is_none() || !matches!(net.role, Role::Client { .. }) || game.screen != Screen::Menu || game.resumable || matches!(game.world, World::Loading(_)) {
+        return;
+    }
+    let mut best: Option<&Remote> = None;
+    for r in &remotes {
+        let flying = r.track.latest().is_some_and(|s| s.flags & proto::FLAG_IDLE == 0);
+        if flying && best.is_none_or(|b| r.id < b.id) {
+            best = Some(r);
+        }
+    }
+    let Some(r) = best else { return };
+    let Some(s) = r.track.latest() else { return };
+    net.placed = true;
+    let g = geo::from_ecef(s.pos);
+    let airports = ctx.airports.0.clone();
+    if let Some((i, _)) = airports.nearest(g.lat, g.lon)
+        && i != game.sel
+    {
+        game.sel = i;
+        game.plan_dest = None;
+        game::reset(&mut game, &airports, &mut ctx);
+        let who = net.name_of(r.id);
+        game.notice(format!("{who} is near {}: selected it so you start together", airports.list[i].ident));
     }
 }
 

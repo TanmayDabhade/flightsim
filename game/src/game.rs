@@ -169,6 +169,9 @@ pub struct Game {
     pub muted: bool,
     pub efb_open: bool,
     pub world: World,
+    /// Our multiplayer pilot id (0 alone or hosting): spreads start positions so pilots don't spawn inside each
+    /// other.
+    pub slot: u16,
 }
 
 impl Game {
@@ -277,6 +280,7 @@ impl Plugin for GamePlugin {
             muted: false,
             efb_open: false,
             world: World::Unloaded,
+            slot: 0,
         })
         .add_systems(Startup, setup)
         .add_systems(Update, (keys.in_set(Frame::Input), (events, watch).chain().after(Frame::Input).before(Frame::Follow)));
@@ -346,8 +350,11 @@ pub fn reset(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
     match start {
         StartKind::Parking => {
             let g = ctx.graphs.get(&ctx.airports, ai);
-            // the stand nearest the middle of the field, facing the taxiway it joins
-            let (si, sn) = g.stand_near(ap, DVec2::ZERO).unwrap();
+            // the stand nearest the middle of the field (the slot-th nearest in multiplayer), facing the taxiway it joins
+            let mut by_dist: Vec<usize> = (0..ap.stands.len()).collect();
+            by_dist.sort_by(|a, b| ap.stands[*a].pos.length().total_cmp(&ap.stands[*b].pos.length()));
+            let want = ap.stands[by_dist[game.slot as usize % by_dist.len()]].pos;
+            let (si, sn) = g.stand_near(ap, want).unwrap();
             let p = ap.stands[si].pos;
             let toward = g.route_to(p, goal.unwrap_or(sn)).and_then(|pts| pts.into_iter().find(|q| q.distance(p) > 3.0)).unwrap_or(p + DVec2::Y);
             let d = toward - p;
@@ -359,7 +366,9 @@ pub fn reset(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
             taxi_out(game, set, ctx, false);
         }
         StartKind::Runway => {
-            let (lat, lon) = ap.geo_of(r.threshold(end) + r.dir(end) * 20.0);
+            // in multiplayer, spaced down the runway: 20 m past the threshold plus 80 m a slot
+            let along = 20.0 + 80.0 * (game.slot % 4) as f64;
+            let (lat, lon) = ap.geo_of(r.threshold(end) + r.dir(end) * along.min(r.length * 0.3));
             let surf = Surface { h: ground, under: Under::Pavement(Pave::Runway), airport: Some(ai), runway: Some(rw) };
             *ctx.sim = Sim::parked(ac, lat, lon, ground, r.heading_deg(end), surf);
             game.atc = Atc::Cleared;
@@ -367,8 +376,10 @@ pub fn reset(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
         }
         StartKind::Approach => {
             // land the way you'd take off: into the wind
-            let (lat, lon) = plan::on_centreline(ap, rw, end, FINAL_DIST);
-            let alt = ap.elev + PAVE_H + ac.gear_h + FINAL_DIST * plan::GLIDE_DEG.to_radians().tan();
+            // in multiplayer, 2.5 km further out a slot, so pilots fly the approach in trail
+            let dist = FINAL_DIST + 2500.0 * (game.slot % 6) as f64;
+            let (lat, lon) = plan::on_centreline(ap, rw, end, dist);
+            let alt = ap.elev + PAVE_H + ac.gear_h + dist * plan::GLIDE_DEG.to_radians().tan();
             let glide = plan::GLIDE_DEG.to_radians();
             let speed = ac.approach_kt / KT;
             // gear down, landing flaps, nose at the alpha for the approach speed, power for the glide path

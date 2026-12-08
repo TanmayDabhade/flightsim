@@ -114,6 +114,8 @@ pub struct Net {
     send_t: f64,
     /// A requested change, applied by `pump` (it has the world access the change needs).
     pub request: Option<Request>,
+    /// After joining, the menu's airport has been set to the one nearest the others (once per join).
+    pub placed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -203,6 +205,7 @@ impl Plugin for NetPlugin {
             seq: 0,
             send_t: f64::NEG_INFINITY,
             request,
+            placed: false,
         })
         .add_plugins((lan::LanPlugin, entry::EntryPlugin, panel::PanelPlugin))
         .add_systems(Update, pump.after(Frame::Input).before(Frame::Follow))
@@ -234,6 +237,10 @@ fn pump(
 ) {
     let now = time.elapsed_secs_f64();
     let me = aircraft_index(game.aircraft());
+    let slot = net.my_id().unwrap_or(0);
+    if game.slot != slot {
+        game.slot = slot;
+    }
     let mut local: Vec<Msg> = vec![];
 
     // requested changes
@@ -266,6 +273,7 @@ fn pump(
                 (Some(server), Ok(s)) => {
                     net.socket = Some(s);
                     net.role = Role::Client { server, id: None, heard: now, hello_t: f64::NEG_INFINITY };
+                    net.placed = false;
                     net.status = format!("Connecting to {server}…");
                 }
                 (None, _) => {
