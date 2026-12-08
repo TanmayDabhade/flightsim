@@ -50,5 +50,17 @@ UDP, so there is no lag on your own controls and the others are smoothed.
 - Joining selects the airport nearest the pilots already flying, and each pilot gets their own stand, runway spot
   or place on the approach.
 
+- The tower knows about the others: it holds you short while someone is on the runway or on final, and warns you
+  on approach if the runway is occupied. A traffic alert sounds when another pilot is on a converging course.
+- Landing scores go to everyone; the best of the session show under the pilot list. A dropped connection is
+  retried three times.
+
+From source, pass the flags after `--`: `cargo run --release -- --host --name Maverick`.
+
+**Troubleshooting.** Nobody can join: allow Circuit through the firewall (Windows asks the first time it hosts;
+if you said no, allow it under *Windows Security → Firewall → Allow an app*), and over the internet forward UDP
+47800 on the host's router to the host. The LAN list is empty: discovery uses broadcasts on UDP 47801, which
+some networks (guest Wi-Fi, VPNs) block; type the host's address instead (`ipconfig` on Windows shows it).
+
 Ports: UDP 47800 for the game (open/forward it on the host to play over the internet) and UDP 47801 for LAN
 discovery.
