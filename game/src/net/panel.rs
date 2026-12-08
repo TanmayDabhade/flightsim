@@ -174,7 +174,7 @@ fn sync(
     }
     let found = lan.as_ref().map(|l| l.found.as_slice()).unwrap_or(&[]);
     let joined_or_joining = matches!(net.role, Role::Client { .. });
-    let hosting = matches!(net.role, Role::Host { .. });
+    let hosting = net.hosting().is_some();
     for (b, inter, mut node, mut border) in &mut btns {
         let show = match *b {
             NetBtn::Host => !net.active(),

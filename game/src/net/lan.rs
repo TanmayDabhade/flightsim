@@ -1,5 +1,5 @@
-//! Finding games on the local network: a hosting game broadcasts a small beacon once a second on `BEACON_PORT`
-//! (and to localhost, for two copies on one machine); every game listens for them and the menu lists what it
+//! Finding games on the local network: a relay (a hosting game's or the headless server) broadcasts a small
+//! beacon once a second on `BEACON_PORT` (and to localhost, for two copies on one machine); every game listens and the menu lists what it
 //! heard in the last few seconds. Optional: if the port is taken the list just stays empty.
 
 use std::io::ErrorKind;
@@ -8,10 +8,9 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use bevy::prelude::*;
 
 use super::proto::{self, MAGIC, MAX_NAME, VERSION};
-use super::{Net, Role};
+use super::Net;
 
 pub const BEACON_PORT: u16 = 47_801;
-const BEACON_EVERY: f64 = 1.0;
 const FORGET_AFTER: f64 = 4.0;
 const T_BEACON: u8 = 0xB0;
 
@@ -56,8 +55,6 @@ pub struct Found {
 #[derive(Resource, Default)]
 pub struct Lan {
     listen: Option<UdpSocket>,
-    send: Option<UdpSocket>,
-    sent_t: f64,
     pub found: Vec<Found>,
 }
 
@@ -74,26 +71,11 @@ fn setup(mut commands: Commands) {
     if let Err(e) = &listen {
         info!("lan: not listening for games on port {BEACON_PORT}: {e}");
     }
-    let send = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| {
-        s.set_broadcast(true)?;
-        s.set_nonblocking(true)?;
-        Ok(s)
-    });
-    commands.insert_resource(Lan { listen: listen.ok(), send: send.ok(), sent_t: f64::NEG_INFINITY, found: vec![] });
+    commands.insert_resource(Lan { listen: listen.ok(), found: vec![] });
 }
 
 fn beacon(mut lan: ResMut<Lan>, net: Res<Net>, time: Res<Time<Real>>) {
     let now = time.elapsed_secs_f64();
-    if let Role::Host { relay, port } = &net.role
-        && now - lan.sent_t >= BEACON_EVERY
-    {
-        lan.sent_t = now;
-        let b = encode(&Beacon { name: net.name.clone(), port: *port, pilots: (relay.peer_count() + 1).min(255) as u8 });
-        if let Some(s) = &lan.send {
-            let _ = s.send_to(&b, (Ipv4Addr::BROADCAST, BEACON_PORT));
-            let _ = s.send_to(&b, (Ipv4Addr::LOCALHOST, BEACON_PORT));
-        }
-    }
     let mut buf = [0u8; 256];
     let mut heard = vec![];
     if let Some(s) = &lan.listen {
@@ -109,7 +91,7 @@ fn beacon(mut lan: ResMut<Lan>, net: Res<Net>, time: Res<Time<Real>>) {
             }
         }
     }
-    let own_port = if let Role::Host { port, .. } = &net.role { Some(*port) } else { None };
+    let own_port = net.hosting().map(|h| h.port);
     for (addr, b) in heard {
         // our own beacon, coming back
         if Some(b.port) == own_port && (addr.ip().is_loopback() || b.name == net.name) {

@@ -1,7 +1,7 @@
-//! Multiplayer: other pilots' aircraft in your sky. One game hosts (it runs the relay and is pilot 0) or a
-//! headless `circuit --server` does; everyone else joins it over UDP. Each game flies its own aircraft with its
-//! own physics and only shares where it is, so there is no lag on your own controls; the others are drawn a
-//! moment in the past, smoothed (interp.rs).
+//! Multiplayer: other pilots' aircraft in your sky. One game hosts (it runs the relay on a thread of its own
+//! and joins it like everyone else) or a headless `circuit --server` does; everyone else joins it over UDP. Each
+//! game flies its own aircraft with its own physics and only shares where it is, so there is no lag on your own
+//! controls; the others are drawn a moment in the past, smoothed (interp.rs).
 //!
 //!     circuit --host [port] [--name Maverick]     host a game (default port 47800)
 //!     circuit --join 192.168.1.20[:port]          join one
@@ -21,6 +21,8 @@ pub mod relay;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use bevy::prelude::*;
 
@@ -105,8 +107,39 @@ pub fn aircraft_index(ac: &aircraft::Aircraft) -> u8 {
 
 pub enum Role {
     Off,
-    Host { relay: Relay, port: u16 },
-    Client { server: SocketAddr, id: Option<u16>, heard: f64, hello_t: f64 },
+    /// Connected (or connecting) to a relay; `hosting` when it is our own, on a thread of this process.
+    Client { server: SocketAddr, id: Option<u16>, heard: f64, hello_t: f64, hosting: Option<Hosting> },
+}
+
+/// The relay we host. It runs on its own thread so the game keeps serving the others even when its window is
+/// minimised or stalls; our own game joins it over localhost like anyone else. Dropping it stops the thread,
+/// which tells everyone the game is over.
+pub struct Hosting {
+    pub port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Hosting {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn host(port: u16, name: String) -> std::io::Result<Hosting> {
+    let sock = UdpSocket::bind(("0.0.0.0", port))?;
+    let port = sock.local_addr()?.port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = stop.clone();
+    let thread = std::thread::Builder::new().name("relay".into()).spawn(move || {
+        if let Err(e) = serve(sock, port, &name, Some(s2), false) {
+            warn!("relay: {e}");
+        }
+    })?;
+    Ok(Hosting { port, stop, thread: Some(thread) })
 }
 
 #[derive(Resource)]
@@ -143,8 +176,14 @@ impl Net {
     pub fn my_id(&self) -> Option<u16> {
         match &self.role {
             Role::Off => None,
-            Role::Host { .. } => Some(HOST_ID),
             Role::Client { id, .. } => *id,
+        }
+    }
+
+    pub fn hosting(&self) -> Option<&Hosting> {
+        match &self.role {
+            Role::Client { hosting, .. } => hosting.as_ref(),
+            Role::Off => None,
         }
     }
 
@@ -171,14 +210,6 @@ impl Net {
         }
     }
 
-    fn flush(&self, outs: Vec<Out>, local: &mut Vec<Msg>) {
-        for o in outs {
-            match o {
-                Out::Send(a, b) => self.send(a, &b),
-                Out::Local(m) => local.push(m),
-            }
-        }
-    }
 }
 
 /// Another pilot's aircraft.
@@ -276,15 +307,16 @@ fn pump(
             }
         }
         match req {
-            Request::Host(port) => match open(port) {
-                Ok(s) => {
+            Request::Host(port) => match (host(port, net.name.clone()), open(0)) {
+                (Ok(h), Ok(s)) => {
                     net.socket = Some(s);
-                    let name = net.name.clone();
-                    net.role = Role::Host { relay: Relay::new(Some((name, me))), port };
-                    net.status = format!("Hosting on port {port}");
-                    game.notice(format!("Hosting a multiplayer game on port {port}"));
+                    let server = SocketAddr::from(([127, 0, 0, 1], h.port));
+                    net.status = format!("Hosting on port {}", h.port);
+                    game.notice(format!("Hosting a multiplayer game on port {}", h.port));
+                    net.role = Role::Client { server, id: None, heard: now, hello_t: f64::NEG_INFINITY, hosting: Some(h) };
+                    net.placed = true; // we're the one others come to
                 }
-                Err(e) => {
+                (_, Err(e)) | (Err(e), _) => {
                     net.status = format!("Can't host on port {port}: {e}");
                     game.notice(net.status.clone());
                 }
@@ -292,7 +324,7 @@ fn pump(
             Request::Join(addr) => match (resolve(&addr), open(0)) {
                 (Some(server), Ok(s)) => {
                     net.socket = Some(s);
-                    net.role = Role::Client { server, id: None, heard: now, hello_t: f64::NEG_INFINITY };
+                    net.role = Role::Client { server, id: None, heard: now, hello_t: f64::NEG_INFINITY, hosting: None };
                     net.placed = false;
                     net.status = format!("Connecting to {server}…");
                 }
@@ -312,10 +344,6 @@ fn pump(
                 let text = proto::clean(&text, proto::MAX_CHAT);
                 if !text.is_empty() {
                     match &mut net.role {
-                        Role::Host { relay, .. } => {
-                            let outs = relay.host_chat(&text);
-                            net.flush(outs, &mut local);
-                        }
                         Role::Client { server, id: Some(id), .. } => {
                             let (server, id) = (*server, *id);
                             net.send(server, &proto::encode(&Msg::Chat { id, text }));
@@ -343,10 +371,6 @@ fn pump(
         };
         let bytes = &buf[..n];
         match &mut net.role {
-            Role::Host { relay, .. } => {
-                let outs = relay.receive(from, bytes, now);
-                net.flush(outs, &mut local);
-            }
             Role::Client { server, id, heard, .. } => {
                 if from != *server {
                     continue;
@@ -354,7 +378,7 @@ fn pump(
                 *heard = now;
                 match proto::decode(bytes) {
                     Some(Msg::Welcome { id: mine }) => {
-                        if id.is_none() {
+                        if id.is_none() && !server.ip().is_loopback() {
                             game.notice(format!("Joined {server} as pilot {mine}"));
                         }
                         *id = Some(mine);
@@ -394,18 +418,8 @@ fn pump(
     let name = net.name.clone();
     let seq = net.seq;
     match &mut net.role {
-        Role::Host { relay, port } => {
-            let port = *port;
-            relay.set_host_aircraft(me);
-            let mut outs = relay.tick(now);
-            if due {
-                outs.extend(relay.host_state(Snap { seq, ..snap() }));
-            }
-            let n = relay.peer_count() + 1;
-            net.status = format!("Hosting on port {port} · {n} pilot{}", if n == 1 { "" } else { "s" });
-            net.flush(outs, &mut local);
-        }
-        Role::Client { server, id, heard, hello_t } => {
+        Role::Client { server, id, heard, hello_t, hosting } => {
+            let hosted = hosting.as_ref().map(|h| h.port);
             let server = *server;
             if now - *heard > TIMEOUT {
                 lost = Some(if id.is_some() {
@@ -422,7 +436,11 @@ fn pump(
                 let id = id.unwrap();
                 net.send(server, &proto::encode(&Msg::State(Snap { id, seq, ..snap() })));
                 let n = net.roster.len().max(1);
-                net.status = format!("Connected to {server} · {n} pilot{}", if n == 1 { "" } else { "s" });
+                let s = if n == 1 { "" } else { "s" };
+                net.status = match hosted {
+                    Some(p) => format!("Hosting on port {p} · {n} pilot{s}"),
+                    None => format!("Connected to {server} · {n} pilot{s}"),
+                };
             }
         }
         Role::Off => {}
@@ -496,7 +514,7 @@ fn pump(
                 net.roster = list;
             }
             Msg::Chat { id, text } => {
-                let from = if id == HOST_ID && matches!(net.role, Role::Host { .. }) { net.name.clone() } else { net.name_of(id) };
+                let from = net.name_of(id);
                 // join / leave notices come from the relay about the pilot concerned
                 let from = if text.ends_with(" joined") || text.ends_with(" left") { "Server".to_string() } else { from };
                 let t = sim.time;
@@ -511,7 +529,7 @@ fn pump(
                         commands.entity(e).despawn();
                     }
                 }
-                if id == HOST_ID && matches!(net.role, Role::Client { .. }) {
+                if id == HOST_ID && net.hosting().is_none() {
                     let s = "The host ended the game".to_string();
                     net.role = Role::Off;
                     net.socket = None;
@@ -533,18 +551,10 @@ fn pump(
 }
 
 fn leave(net: &mut Net) {
-    let mut sink = vec![];
-    match &mut net.role {
-        Role::Host { relay, .. } => {
-            let outs = relay.shutdown();
-            net.flush(outs, &mut sink);
-        }
-        Role::Client { server, id: Some(id), .. } => {
-            let (server, id) = (*server, *id);
-            net.send(server, &proto::encode(&Msg::Bye { id }));
-        }
-        _ => {}
+    if let Role::Client { server, id: Some(id), .. } = &net.role {
+        net.send(*server, &proto::encode(&Msg::Bye { id: *id }));
     }
+    // dropping the role stops a hosted relay, which says goodbye to everyone
     net.role = Role::Off;
     net.socket = None;
     net.roster.clear();
@@ -719,17 +729,31 @@ fn tags(
 /// `circuit --server [port]`: the relay alone, no window. Ctrl-C to stop.
 pub fn run_server(port: u16) -> std::io::Result<()> {
     let sock = UdpSocket::bind(("0.0.0.0", port))?;
-    sock.set_read_timeout(Some(std::time::Duration::from_millis(50)))?;
     println!("Circuit relay listening on UDP port {port}. Players join with: circuit --join <this machine's address>:{port}");
-    // the server shows up in the menu's list of games on the local network too
+    let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Server".into());
+    serve(sock, port, &format!("{host} server"), None, true)
+}
+
+/// The relay loop, for the headless server and a hosting game's thread: forward, time out, beacon on the LAN
+/// as `name`, until `stop` (then tell everyone the game is over).
+fn serve(sock: UdpSocket, port: u16, name: &str, stop: Option<Arc<AtomicBool>>, log: bool) -> std::io::Result<()> {
+    sock.set_read_timeout(Some(std::time::Duration::from_millis(20)))?;
+    // the game shows up in the menu's list of games on the local network
     let beacon = UdpSocket::bind(("0.0.0.0", 0)).and_then(|s| s.set_broadcast(true).map(|_| s)).ok();
     let mut beacon_t = f64::NEG_INFINITY;
-    let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Server".into());
     let start = std::time::Instant::now();
     let mut relay = Relay::new(None);
     let mut buf = [0u8; 2048];
     let mut last_count = 0;
     loop {
+        if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+            for o in relay.farewell() {
+                if let Out::Send(a, b) = o {
+                    let _ = sock.send_to(&b, a);
+                }
+            }
+            return Ok(());
+        }
         let now = start.elapsed().as_secs_f64();
         let mut outs = vec![];
         match sock.recv_from(&mut buf) {
@@ -742,7 +766,7 @@ pub fn run_server(port: u16) -> std::io::Result<()> {
             && let Some(b) = &beacon
         {
             beacon_t = now;
-            let bytes = lan::encode(&lan::Beacon { name: format!("{host} server"), port, pilots: relay.peer_count().min(255) as u8 });
+            let bytes = lan::encode(&lan::Beacon { name: name.to_string(), port, pilots: relay.peer_count().min(255) as u8 });
             let _ = b.send_to(&bytes, (std::net::Ipv4Addr::BROADCAST, lan::BEACON_PORT));
             let _ = b.send_to(&bytes, (std::net::Ipv4Addr::LOCALHOST, lan::BEACON_PORT));
         }
@@ -751,7 +775,7 @@ pub fn run_server(port: u16) -> std::io::Result<()> {
                 let _ = sock.send_to(&b, a);
             }
         }
-        if relay.peer_count() != last_count {
+        if log && relay.peer_count() != last_count {
             last_count = relay.peer_count();
             let names: Vec<_> = relay.roster().into_iter().map(|e| e.name).collect();
             println!("{} pilot(s): {}", last_count, names.join(", "));
@@ -870,5 +894,33 @@ mod tests {
         assert_eq!((s.id, s.pos), (ida, snap.pos));
         let Msg::Roster(r) = wait_for(&b, &|m| matches!(m, Msg::Roster(r) if r.len() == 2), &|| {}) else { unreachable!() };
         assert_eq!(r.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+    }
+
+    #[test]
+    fn a_hosted_relay_runs_on_its_own_and_says_goodbye_when_dropped() {
+        use std::time::{Duration, Instant};
+        let h = host(0, "Host".into()).unwrap();
+        let server = SocketAddr::from(([127, 0, 0, 1], h.port));
+        let c = UdpSocket::bind("127.0.0.1:0").unwrap();
+        c.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let mut buf = [0u8; 2048];
+        let mut wait = |want: &dyn Fn(&Msg) -> bool, poke: &dyn Fn()| {
+            let end = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < end {
+                poke();
+                if let Ok((n, _)) = c.recv_from(&mut buf)
+                    && let Some(m) = proto::decode(&buf[..n])
+                    && want(&m)
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        assert!(wait(&|m| matches!(m, Msg::Welcome { .. }), &|| {
+            c.send_to(&proto::encode(&Msg::Hello { name: "A".into(), aircraft: 0 }), server).unwrap();
+        }));
+        drop(h);
+        assert!(wait(&|m| *m == Msg::Bye { id: HOST_ID }, &|| {}));
     }
 }

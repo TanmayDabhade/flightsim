@@ -55,12 +55,6 @@ impl Relay {
         self.peers.len()
     }
 
-    pub fn set_host_aircraft(&mut self, aircraft: u8) {
-        if let Some(h) = &mut self.host {
-            h.aircraft = aircraft;
-        }
-    }
-
     pub fn roster(&self) -> Vec<RosterEntry> {
         let mut list: Vec<_> = self.host.iter().cloned().collect();
         let mut peers: Vec<_> = self.peers.values().map(|p| RosterEntry { id: p.id, name: p.name.clone(), aircraft: p.aircraft }).collect();
@@ -160,25 +154,6 @@ impl Relay {
         self.roster_t = f64::NEG_INFINITY;
     }
 
-    /// The hosting pilot's own state, to everyone.
-    pub fn host_state(&mut self, mut s: Snap) -> Vec<Out> {
-        let mut out = vec![];
-        if let Some(h) = &mut self.host {
-            s.id = HOST_ID;
-            h.aircraft = s.aircraft;
-            self.broadcast(&Msg::State(s), None, false, &mut out);
-        }
-        out
-    }
-
-    pub fn host_chat(&mut self, text: &str) -> Vec<Out> {
-        let mut out = vec![];
-        if self.host.is_some() {
-            self.broadcast(&Msg::Chat { id: HOST_ID, text: proto::clean(text, proto::MAX_CHAT) }, None, true, &mut out);
-        }
-        out
-    }
-
     /// Drop the silent, and send the roster when it is due.
     pub fn tick(&mut self, now: f64) -> Vec<Out> {
         let mut out = vec![];
@@ -195,14 +170,13 @@ impl Relay {
         out
     }
 
-    /// Closing down: tell everyone.
-    pub fn shutdown(&mut self) -> Vec<Out> {
+    /// A hosted relay closing: tell everyone the game is over (they see the host leave).
+    pub fn farewell(&self) -> Vec<Out> {
         let mut out = vec![];
-        if self.host.is_some() {
-            self.broadcast(&Msg::Bye { id: HOST_ID }, None, false, &mut out);
-        }
+        self.broadcast(&Msg::Bye { id: HOST_ID }, None, false, &mut out);
         out
     }
+
 }
 
 #[cfg(test)]
@@ -316,14 +290,5 @@ mod tests {
         }
         let out = r.receive(addr(7), &proto::encode(&Msg::Hello { name: "late".into(), aircraft: 0 }), 0.0);
         assert!(matches!(sends(&out)[..], [(_, Msg::Reject { .. })]));
-    }
-
-    #[test]
-    fn host_state_reaches_peers_only() {
-        let mut r = Relay::new(Some(("Host".into(), 0)));
-        hello(&mut r, addr(1), "A", 0.0);
-        let out = r.host_state(snap(1));
-        assert!(locals(&out).is_empty());
-        assert!(matches!(sends(&out)[..], [(_, Msg::State(Snap { id: HOST_ID, .. }))]));
     }
 }
