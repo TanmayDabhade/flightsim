@@ -1,0 +1,109 @@
+{
+  "F16C_Refined_Collision.glb": {
+    "triangles": 48,
+    "degenerate_triangles": 0,
+    "meshes": 4,
+    "materials": 1,
+    "skins": 0,
+    "animations": [],
+    "mesh_position_bounds_min": [
+      -6.900000095367432,
+      -1.3250000476837158,
+      -2.0999999046325684
+    ],
+    "mesh_position_bounds_max": [
+      6.900000095367432,
+      1.3250000476837158,
+      2.0999999046325684
+    ],
+    "all_textures_embedded": true,
+    "finite_positions_normals_uvs": true,
+    "all_meshes_have_uvs": true,
+    "valid_index_ranges": true,
+    "normalized_skin_weights": true
+  },
+  "F16C_Refined_LOD0.glb": {
+    "triangles": 93636,
+    "degenerate_triangles": 0,
+    "meshes": 32,
+    "materials": 19,
+    "skins": 1,
+    "animations": [
+      "Canopy_Open",
+      "Control_Surfaces",
+      "Gear_Retract",
+      "Speedbrakes_Open"
+    ],
+    "mesh_position_bounds_min": [
+      -7.53000020980835,
+      0.0,
+      -5.160211563110352
+    ],
+    "mesh_position_bounds_max": [
+      7.53000020980835,
+      4.880000114440918,
+      5.160211563110352
+    ],
+    "all_textures_embedded": true,
+    "finite_positions_normals_uvs": true,
+    "all_meshes_have_uvs": true,
+    "valid_index_ranges": true,
+    "normalized_skin_weights": true
+  },
+  "F16C_Refined_LOD1.glb": {
+    "triangles": 42145,
+    "degenerate_triangles": 0,
+    "meshes": 32,
+    "materials": 19,
+    "skins": 1,
+    "animations": [
+      "Canopy_Open",
+      "Control_Surfaces",
+      "Gear_Retract",
+      "Speedbrakes_Open"
+    ],
+    "mesh_position_bounds_min": [
+      -7.530002117156982,
+      0.0,
+      -5.160211563110352
+    ],
+    "mesh_position_bounds_max": [
+      7.530043601989746,
+      4.880000114440918,
+      5.160211563110352
+    ],
+    "all_textures_embedded": true,
+    "finite_positions_normals_uvs": true,
+    "all_meshes_have_uvs": true,
+    "valid_index_ranges": true,
+    "normalized_skin_weights": true
+  },
+  "F16C_Refined_LOD2.glb": {
+    "triangles": 15933,
+    "degenerate_triangles": 0,
+    "meshes": 32,
+    "materials": 19,
+    "skins": 1,
+    "animations": [
+      "Canopy_Open",
+      "Control_Surfaces",
+      "Gear_Retract",
+      "Speedbrakes_Open"
+    ],
+    "mesh_position_bounds_min": [
+      -7.530022144317627,
+      -0.0025917456950992346,
+      -5.160211563110352
+    ],
+    "mesh_position_bounds_max": [
+      7.530423641204834,
+      4.879746913909912,
+      5.160211563110352
+    ],
+    "all_textures_embedded": true,
+    "finite_positions_normals_uvs": true,
+    "all_meshes_have_uvs": true,
+    "valid_index_ranges": true,
+    "normalized_skin_weights": true
+  }
+}

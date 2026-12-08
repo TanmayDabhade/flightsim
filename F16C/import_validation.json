@@ -1,0 +1,36 @@
+{
+  "glb": {
+    "mesh_objects": 32,
+    "bones": 32,
+    "animation_names": [
+      "Canopy_Open_F16C_Rig",
+      "Control_Surfaces_F16C_Rig",
+      "Gear_Retract_F16C_Rig",
+      "Speedbrakes_Open_F16C_Rig"
+    ],
+    "import_succeeded": true,
+    "nose_wheel_centers_by_animation_frame": [
+      [
+        -1.893858790397644,
+        0.00015964717022143304,
+        0.2350160777568817
+      ],
+      [
+        -0.8280566334724426,
+        0.00015971585526131094,
+        1.3799444437026978
+      ]
+    ]
+  },
+  "fbx": {
+    "mesh_objects": 32,
+    "bones": 32,
+    "animation_names": [
+      "F16C_Rig|F16C_Rig|Canopy_Open",
+      "F16C_Rig|F16C_Rig|Control_Surfaces",
+      "F16C_Rig|F16C_Rig|Gear_Retract",
+      "F16C_Rig|F16C_Rig|Speedbrakes_Open"
+    ],
+    "import_succeeded": true
+  }
+}

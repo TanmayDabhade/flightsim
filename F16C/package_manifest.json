@@ -1,0 +1,142 @@
+{
+  "F16C_Refined.blend": {
+    "bytes": 2748991,
+    "sha256": "da39c681df56da0ead468a7d7d5eb6f539e4656f591ace370b33433ff1d311a3"
+  },
+  "F16C_Refined_Collision.glb": {
+    "bytes": 6600,
+    "sha256": "911e3f7dd0805f8c6a13adb0559bffe2703c9f118209d796d5200c5a69895571"
+  },
+  "F16C_Refined_LOD0.fbx": {
+    "bytes": 5380476,
+    "sha256": "6c627fa831ff579b18d14c5e7f21e73c15e75a49e97e3e887f60fc2d8633a978"
+  },
+  "F16C_Refined_LOD0.glb": {
+    "bytes": 4623788,
+    "sha256": "7504b333216ae6b6db922ad2718a97842cfd46b8c1e4c419a5d251515f931c69"
+  },
+  "F16C_Refined_LOD1.glb": {
+    "bytes": 2767008,
+    "sha256": "504d238266fc3a70b17b6d70580abac9ea0637b86a59c195b0b91b95e89390bd"
+  },
+  "F16C_Refined_LOD2.glb": {
+    "bytes": 1608828,
+    "sha256": "a54fa2c43bdaca964adcf68f1e97ed38ac8e57368c8e1295285b930d1faefc52"
+  },
+  "README.md": {
+    "bytes": 7194,
+    "sha256": "525ada1028a0f22a8f924d6ff6f0f521bd5bbaf094ba5dbd5cb7e445afdf0f8b"
+  },
+  "asset_stats.json": {
+    "bytes": 485,
+    "sha256": "5eef9c1635bd8cd5e8c40b129dc374b30cfd76262120d3fd2d741b205a293b45"
+  },
+  "gear_pose_validation.json": {
+    "bytes": 1212,
+    "sha256": "f90f754f4964b6043117fea7d3591c868c2f45018fa9e6362ed37829986f9087"
+  },
+  "import_validation.json": {
+    "bytes": 796,
+    "sha256": "20242011b67367a2917aca31fecfbc1ee6970da9f9c646fe17948cc0603285fa"
+  },
+  "previews/F16C_Refined_Front.png": {
+    "bytes": 838249,
+    "sha256": "7d4837147177f51af2ecdad2acfb081c654a77f366cbfc068c76732975f1a8d9"
+  },
+  "previews/F16C_Refined_Gear_Up.png": {
+    "bytes": 948106,
+    "sha256": "02e5b947d10ed777bcf08d6c4223818f2003534d8814baddc34578f15639bdb8"
+  },
+  "previews/F16C_Refined_Hero.png": {
+    "bytes": 2714173,
+    "sha256": "98f57141fb6266fbce6032bd37a501bfa0419636e0d91d1075bccdbb143e011a"
+  },
+  "previews/F16C_Refined_Rear.png": {
+    "bytes": 2718981,
+    "sha256": "5f8b61ed08fc858f2c4d95dcea7ce4e341b19fd08af7c0d1bb20768ea4517552"
+  },
+  "previews/F16C_Refined_Side.png": {
+    "bytes": 937268,
+    "sha256": "bb604de1c75eb6dbf7964f3c160ebed84378c30611c129592345e8a1c9a4f926"
+  },
+  "previews/F16C_Refined_Top.png": {
+    "bytes": 2056878,
+    "sha256": "9b2a21e43971ea11788cd5e59824e43b67637e60029e3aed830cb619157b6e7f"
+  },
+  "source/build_refined.py": {
+    "bytes": 27768,
+    "sha256": "9829b20e5165e08aa13266264ac0169cbfc5038ac4831beec8f38d57b42a8dc4"
+  },
+  "source/check_imports.py": {
+    "bytes": 1713,
+    "sha256": "44bbc5b2b717d9fb7beb97146bc67e7f8d5617788609e121a88ed3367d94bfcd"
+  },
+  "source/finish_asset.py": {
+    "bytes": 11228,
+    "sha256": "2f43fc420904022793f65e140d3d288635e9dd1a9b48dde3cd124adb03dd8561"
+  },
+  "source/make_textures.py": {
+    "bytes": 6238,
+    "sha256": "82e4dde74f31b81c503ddf7b5ddcea56bebce325173d4c2ef2c615913f0be1a4"
+  },
+  "source/render_checks.py": {
+    "bytes": 1815,
+    "sha256": "d5908510bac9a4a4fdf7e6aa0f594895947e59673db1e4f8a48a9562675cb324"
+  },
+  "source/validate_asset.py": {
+    "bytes": 2690,
+    "sha256": "0c56de2fd2c47b799cdb11349c4b9487a28af0aafe9425144685a3d581d78309"
+  },
+  "textures/Fuselage_BaseColor.png": {
+    "bytes": 246949,
+    "sha256": "dbfc1081508fc1f95db30c9e42b592eb620e8c55c53dfebefdaa951a27769e34"
+  },
+  "textures/Fuselage_Normal.png": {
+    "bytes": 36483,
+    "sha256": "2b9275509b6b7d4bdaa30ea9eb6be71f87c53183e1f83f60639522ac694badd2"
+  },
+  "textures/Fuselage_Roughness.png": {
+    "bytes": 1695,
+    "sha256": "59c623017857f2f37774fa271a064a0e66bf2eda495fcf811fb7a023c954c17b"
+  },
+  "textures/Stores_BaseColor.png": {
+    "bytes": 13928,
+    "sha256": "67ba085f06c566b33fb0f06280cc901524b9a5d281bbdddab11bd1a7bffcfe90"
+  },
+  "textures/Stores_Normal.png": {
+    "bytes": 2336,
+    "sha256": "667764acd9814b49c013f15ac9d165978e999854e20a87c961fea1d984729a96"
+  },
+  "textures/Stores_Roughness.png": {
+    "bytes": 228,
+    "sha256": "cada49da5503111b22727b38f000e31dd0aa962eb4c7abafade09e9adbe59204"
+  },
+  "textures/Tail_BaseColor.png": {
+    "bytes": 30712,
+    "sha256": "1b85a648ff43fe3892f3a0d343cdfc2ad7805e740c47f69f8bd997349e76630f"
+  },
+  "textures/Tail_Normal.png": {
+    "bytes": 8394,
+    "sha256": "c8d0e2e14e547ae5478e2e0d4e6d246bc86a1cc2a092d257bea7ae6f14d12e55"
+  },
+  "textures/Tail_Roughness.png": {
+    "bytes": 392,
+    "sha256": "992396f338009cc22f3c07443d0d6f4789bed335e8e37d2d9f403a1f50a8897c"
+  },
+  "textures/Wings_BaseColor.png": {
+    "bytes": 65024,
+    "sha256": "7bf1dc62c57b7ece52e5a65e4516cd55f69f94ee8568c23b8ac1eaf124ae67d7"
+  },
+  "textures/Wings_Normal.png": {
+    "bytes": 30752,
+    "sha256": "9ecffe66033593254ee6ef470e03adfbc033cd64a01d45a3e204f2ae5f931e1f"
+  },
+  "textures/Wings_Roughness.png": {
+    "bytes": 1130,
+    "sha256": "254b52eba373f1b2bf3ed12295e1e7ce483192d46634328e4c17621953872b99"
+  },
+  "validation_report.json": {
+    "bytes": 2583,
+    "sha256": "f0c5c3b9a1d9e72cf9adcbdc17bb8f7ab37b32b98eaf8c48d89adedfa09a8371"
+  }
+}

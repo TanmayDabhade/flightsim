@@ -1,0 +1,21 @@
+{
+  "asset": "F16C reference-refined visual game asset v2",
+  "units": "meters",
+  "blender_axis": "-X forward, +Z up",
+  "LOD0_triangles": 93636,
+  "LOD0_mesh_objects": 32,
+  "bones": 32,
+  "material_count": 19,
+  "animations": [
+    "Gear_Retract",
+    "Canopy_Open",
+    "Control_Surfaces",
+    "Speedbrakes_Open"
+  ],
+  "LOD1_triangles": 42145,
+  "LOD2_triangles": 15933,
+  "source_mesh_triangles": 93636,
+  "length_m": 15.06,
+  "height_m": 4.88,
+  "loaded_span_m": 10.3204231262
+}
