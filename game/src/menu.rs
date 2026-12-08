@@ -320,6 +320,20 @@ fn sync(
         }
     }
     if set.list.is_empty() {
+        // no tiles/airports.json (the tiles folder isn't in git): say how to get them instead of a dead menu
+        for (mut t, mut c, which) in &mut texts {
+            let v = match which {
+                MenuText::Name => "No airports found".to_string(),
+                MenuText::Info => "Copy the tiles folder from a machine that has it into the repo root, or build it: python tools/tilegen/tilegen.py download, then global and bay --quick, then python tools/airports/airports.py.".to_string(),
+                _ => continue,
+            };
+            if t.0 != v {
+                t.0 = v;
+            }
+            if c.0 != WARN {
+                c.0 = WARN;
+            }
+        }
         return;
     }
     let ap = &set.list[game.sel];
