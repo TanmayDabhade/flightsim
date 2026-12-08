@@ -101,6 +101,15 @@ pub fn resolve(addr: &str) -> Option<SocketAddr> {
     all.iter().find(|a| a.is_ipv4()).or(all.first()).copied()
 }
 
+/// This machine's address on the local network, for telling friends what to join. Connecting a UDP socket only
+/// picks the route; nothing is sent.
+pub fn lan_ip() -> Option<std::net::IpAddr> {
+    let s = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    s.connect(("192.0.2.1", 9)).ok()?; // TEST-NET-1: never routed anywhere real
+    let ip = s.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then_some(ip)
+}
+
 pub fn aircraft_index(ac: &aircraft::Aircraft) -> u8 {
     aircraft::ALL.iter().position(|a| std::ptr::eq(*a, ac)).unwrap_or(0) as u8
 }
@@ -116,6 +125,8 @@ pub enum Role {
 /// which tells everyone the game is over.
 pub struct Hosting {
     pub port: u16,
+    /// What others type to join: this machine's LAN address and the port.
+    pub addr: String,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -139,7 +150,8 @@ fn host(port: u16, name: String) -> std::io::Result<Hosting> {
             warn!("relay: {e}");
         }
     })?;
-    Ok(Hosting { port, stop, thread: Some(thread) })
+    let addr = lan_ip().map(|ip| if port == DEFAULT_PORT { ip.to_string() } else { format!("{ip}:{port}") }).unwrap_or_else(|| format!("this computer's address, port {port}"));
+    Ok(Hosting { port, addr, stop, thread: Some(thread) })
 }
 
 #[derive(Resource)]
@@ -352,8 +364,8 @@ fn pump(
                 (Ok(h), Ok(s)) => {
                     net.socket = Some(s);
                     let server = SocketAddr::from(([127, 0, 0, 1], h.port));
-                    net.status = format!("Hosting on port {}", h.port);
-                    game.notice(format!("Hosting a multiplayer game on port {}", h.port));
+                    net.status = format!("Hosting · others join {}", h.addr);
+                    game.notice(format!("Hosting: others join {}", h.addr));
                     net.role = Role::Client { server, id: None, heard: now, hello_t: f64::NEG_INFINITY, hosting: Some(h) };
                     net.placed = true; // we're the one others come to
                 }
@@ -462,7 +474,7 @@ fn pump(
     let seq = net.seq;
     match &mut net.role {
         Role::Client { server, id, heard, hello_t, hosting } => {
-            let hosted = hosting.as_ref().map(|h| h.port);
+            let hosted = hosting.as_ref().map(|h| h.addr.clone());
             let server = *server;
             if now - *heard > TIMEOUT {
                 let retrying = retry.map(|r| r.1);
@@ -493,7 +505,7 @@ fn pump(
                 let n = net.roster.len().max(1);
                 let s = if n == 1 { "" } else { "s" };
                 net.status = match hosted {
-                    Some(p) => format!("Hosting on port {p} · {n} pilot{s}"),
+                    Some(a) => format!("Hosting · others join {a} · {n} pilot{s}"),
                     None => format!("Connected to {server} · {n} pilot{s}"),
                 };
             }
