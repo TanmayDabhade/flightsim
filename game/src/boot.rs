@@ -35,7 +35,7 @@ pub struct BootPlugin;
 
 impl Plugin for BootPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, spawn).add_systems(Update, (load, show).chain());
+        app.add_systems(Startup, (spawn, maximize)).add_systems(Update, ((load, show).chain(), fit_ui));
     }
 }
 
@@ -58,6 +58,27 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>) {
                 });
             c.spawn((LoadText::Detail, Text::new(""), fonts.medium(16.0), TextColor(DIM)));
         });
+}
+
+/// Open maximised: the 1440 x 900 default is taller than many laptop screens once display scaling is applied,
+/// which cut off the bottom of the menu.
+fn maximize(mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>) {
+    for mut w in &mut windows {
+        w.set_maximized(true);
+    }
+}
+
+/// The UI was laid out for a window about 900 px tall: scale it down to fit shorter ones (and keep it whole).
+pub fn ui_scale_for(width: f32, height: f32) -> f32 {
+    (height / 900.0).min(width / 1300.0).clamp(0.55, 1.0)
+}
+
+fn fit_ui(windows: Query<&Window, With<bevy::window::PrimaryWindow>>, mut scale: ResMut<UiScale>) {
+    let Ok(w) = windows.single() else { return };
+    let s = ui_scale_for(w.width(), w.height());
+    if (scale.0 - s).abs() > 0.01 {
+        scale.0 = s;
+    }
 }
 
 /// What fraction of the way we are, from the time waited and the tiles still loading.
@@ -144,6 +165,14 @@ fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_scales_down_for_small_windows_only() {
+        assert_eq!(ui_scale_for(1440.0, 900.0), 1.0);
+        assert_eq!(ui_scale_for(2560.0, 1400.0), 1.0);
+        assert!((ui_scale_for(1280.0, 720.0) - 0.8).abs() < 0.02);
+        assert_eq!(ui_scale_for(400.0, 300.0), 0.55);
+    }
 
     #[test]
     fn progress_goes_from_zero_to_one() {
