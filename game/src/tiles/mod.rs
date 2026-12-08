@@ -51,6 +51,9 @@ impl TileSource {
                 Self { root: None, manifest: Manifest::synthetic() }
             }
             Ok(manifest) => {
+                if !root.join("dem/0/0/0.bin").exists() {
+                    warn!("no global tiles in {}: outside the built areas the Earth is a flat placeholder. Run `python tools/tilegen/tilegen.py global` (a few minutes).", root.display());
+                }
                 info!("terrain tiles: {} (areas: {})", root.display(), manifest.areas.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "));
                 Self { root: Some(root), manifest }
             }
@@ -196,13 +199,16 @@ fn load(
     inherited: Option<(Arc<Dem>, TileKey)>,
     airports: Arc<AirportSet>,
 ) -> Result<Loaded, String> {
+    // a file the manifest promises but that isn't there (e.g. the Bay built without `tilegen.py global`):
+    // stand in the placeholder for it, so the detailed tiles below can still load
+    let missing = |p: &std::path::Path| !p.exists();
     let (dem, dem_key, water) = if own_dem {
         let dem = match &root {
-            Some(r) => {
+            Some(r) if !missing(&tile_path(r, "dem", k, "bin")) => {
                 let p = tile_path(r, "dem", k, "bin");
                 Dem::parse(&std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?)?
             }
-            None => Dem::flat(0.0, 0),
+            _ => Dem::flat(0.0, 0),
         };
         let water = terrain::water_image(&dem.water, dem.m);
         (Arc::new(dem), k, Some(water))
@@ -211,7 +217,7 @@ fn load(
         (d, dk, None)
     };
     let image = match &root {
-        Some(r) => {
+        Some(r) if !missing(&tile_path(r, "img", k, "jpg")) => {
             let p = tile_path(r, "img", k, "jpg");
             let bytes = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
             let rgb = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
@@ -220,7 +226,7 @@ fn load(
             let (w, h) = rgb.dimensions();
             terrain::color_image(rgb.into_raw(), w, h, false)
         }
-        None => terrain::placeholder_image(k),
+        _ => terrain::placeholder_image(k),
     };
     let mesh = mesh::build(k, &dem, dem_key, &airports);
     Ok(Loaded { mesh, image, water, dem, dem_key })
