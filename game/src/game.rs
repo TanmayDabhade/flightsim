@@ -174,6 +174,8 @@ pub struct Game {
     pub slot: u16,
     /// Lines for the other pilots (landings, crashes); the network sends them as chat, or drops them alone.
     pub outbox: Vec<String>,
+    /// Another pilot on a converging course (net.rs), for the warning line.
+    pub traffic: Option<String>,
 }
 
 impl Game {
@@ -284,6 +286,7 @@ impl Plugin for GamePlugin {
             world: World::Unloaded,
             slot: 0,
             outbox: vec![],
+            traffic: None,
         })
         .add_systems(Startup, setup)
         .add_systems(Update, (keys.in_set(Frame::Input), (events, watch).chain().after(Frame::Input).before(Frame::Follow)));
@@ -1082,6 +1085,9 @@ pub fn warning(game: &Game, sim: &Sim, cache: &TileCache) -> (String, &'static s
         };
         if let Some((t, h)) = w {
             return (t, h);
+        }
+        if let Some(t) = &game.traffic {
+            return (t.clone(), "TRAFFIC");
         }
     } else if !sim.surf.on_runway() && s.speed > 16.0 {
         return ("Taxi slower, under 30 kt.".into(), "");

@@ -219,7 +219,7 @@ impl Plugin for NetPlugin {
         })
         .add_plugins((lan::LanPlugin, entry::EntryPlugin, panel::PanelPlugin))
         .add_systems(Update, pump.after(Frame::Input).before(Frame::Follow))
-        .add_systems(Update, (follow_remotes, collide).chain().in_set(Frame::Follow))
+        .add_systems(Update, (follow_remotes, collide, traffic).chain().in_set(Frame::Follow))
         .add_systems(Update, spectate.in_set(Frame::Input))
         .add_systems(Update, tags.after(Frame::Place))
         .add_systems(Last, goodbye);
@@ -599,6 +599,57 @@ fn spectate(keys: Res<ButtonInput<KeyCode>>, game: Res<Game>, sim: Res<Sim>, mut
     }
 }
 
+/// Look this far ahead for a conflict (s), and call it one inside this distance (m) or this height (m).
+const TRAFFIC_LOOKAHEAD: f64 = 25.0;
+const TRAFFIC_MISS: f64 = 300.0;
+const TRAFFIC_VERT: f64 = 150.0;
+
+/// Closest approach of two aircraft flying straight: (seconds from now, clamped to the look-ahead; distance).
+pub fn closest_approach(rel_pos: bevy::math::DVec3, rel_vel: bevy::math::DVec3) -> (f64, f64) {
+    let vv = rel_vel.length_squared();
+    let t = if vv < 1e-6 { 0.0 } else { (-rel_pos.dot(rel_vel) / vv).clamp(0.0, TRAFFIC_LOOKAHEAD) };
+    (t, (rel_pos + rel_vel * t).length())
+}
+
+/// "2 o'clock" from our heading (degrees true) and the bearing to the other aircraft (degrees true).
+pub fn clock(heading: f64, bearing: f64) -> u32 {
+    let rel = (bearing - heading).rem_euclid(360.0);
+    let h = (rel / 30.0).round() as u32 % 12;
+    if h == 0 { 12 } else { h }
+}
+
+/// A simple collision-avoidance alert: the nearest pilot we'd pass within `TRAFFIC_MISS` in the next
+/// `TRAFFIC_LOOKAHEAD` seconds, by clock position and above or below. Only in the air.
+fn traffic(mut game: ResMut<Game>, sim: Res<Sim>, net: Res<Net>, q: Query<(&Remote, &Pose, &Visibility)>) {
+    let mut found: Option<(f64, String)> = None;
+    if game.screen == Screen::Flying && !sim.crashed && !sim.fs.on_ground {
+        let me = sim.geo();
+        let to_local = crate::geo::ecef_to_local(me.lat, me.lon);
+        for (r, pose, vis) in &q {
+            let Some(s) = r.track.latest() else { continue };
+            if *vis == Visibility::Hidden || s.flags & (proto::FLAG_ON_GROUND | proto::FLAG_CRASHED) != 0 {
+                continue;
+            }
+            let rel = to_local * (pose.pos - sim.pos);
+            if rel.length() > 15_000.0 {
+                continue;
+            }
+            let (t, miss) = closest_approach(rel, to_local * (s.vel - sim.v));
+            let vert = (rel + to_local * (s.vel - sim.v) * t).y;
+            if miss < TRAFFIC_MISS && vert.abs() < TRAFFIC_VERT && found.as_ref().is_none_or(|f| t < f.0) {
+                let bearing = rel.x.atan2(-rel.z).to_degrees();
+                let o = clock(sim.heading_deg(), bearing);
+                let level = if rel.y > 60.0 { "high" } else if rel.y < -60.0 { "low" } else { "same height" };
+                found = Some((t, format!("Traffic: {} at {o} o'clock, {level}, {:.1} nm. Turn or change height.", net.name_of(r.id), rel.length() / 1852.0)));
+            }
+        }
+    }
+    let msg = found.map(|f| f.1);
+    if game.traffic != msg {
+        game.traffic = msg;
+    }
+}
+
 /// Two aircraft closer than this (m, centre to centre) have hit each other. About a wingspan.
 pub const COLLIDE_M: f64 = 11.0;
 
@@ -734,6 +785,27 @@ mod tests {
         assert_eq!(resolve(" 127.0.0.1 "), Some(SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT))));
         assert!(resolve("localhost").is_some());
         assert_eq!(resolve(""), None);
+    }
+
+    #[test]
+    fn closest_approach_of_head_on_and_diverging_traffic() {
+        use bevy::math::DVec3;
+        // 2 km ahead, closing at 200 m/s, offset 100 m: closest in 10 s at 100 m
+        let (t, d) = closest_approach(DVec3::new(100.0, 0.0, -2000.0), DVec3::new(0.0, 0.0, 200.0));
+        assert!((t - 10.0).abs() < 1e-9 && (d - 100.0).abs() < 1e-9);
+        // moving apart: closest is now
+        let (t, d) = closest_approach(DVec3::new(0.0, 0.0, -500.0), DVec3::new(0.0, 0.0, -50.0));
+        assert_eq!(t, 0.0);
+        assert!((d - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn clock_positions() {
+        assert_eq!(clock(0.0, 0.0), 12);
+        assert_eq!(clock(0.0, 90.0), 3);
+        assert_eq!(clock(90.0, 0.0), 9);
+        assert_eq!(clock(350.0, 20.0), 1);
+        assert_eq!(clock(0.0, 185.0), 6);
     }
 
     #[test]
