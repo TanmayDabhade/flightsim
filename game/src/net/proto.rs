@@ -59,6 +59,8 @@ pub enum Msg {
     Roster(Vec<RosterEntry>),
     Chat { id: u16, text: String },
     Bye { id: u16 },
+    /// A landing, for the session leaderboard: where, the score and the sink rate.
+    Score { id: u16, airport: String, score: i32, fpm: i32 },
 }
 
 const T_HELLO: u8 = 1;
@@ -68,6 +70,7 @@ const T_STATE: u8 = 4;
 const T_ROSTER: u8 = 5;
 const T_CHAT: u8 = 6;
 const T_BYE: u8 = 7;
+const T_SCORE: u8 = 8;
 
 /// Cut to at most `max` bytes on a character boundary, dropping control characters.
 pub fn clean(s: &str, max: usize) -> String {
@@ -227,6 +230,13 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.u8(T_BYE);
             w.u16(*id);
         }
+        Msg::Score { id, airport, score, fpm } => {
+            w.u8(T_SCORE);
+            w.u16(*id);
+            w.str(airport, 8);
+            w.u32(*score as u32);
+            w.u32(*fpm as u32);
+        }
     }
     w.0
 }
@@ -264,6 +274,7 @@ pub fn decode(b: &[u8]) -> Option<Msg> {
         }
         T_CHAT => Msg::Chat { id: r.u16()?, text: r.str(MAX_CHAT)? },
         T_BYE => Msg::Bye { id: r.u16()? },
+        T_SCORE => Msg::Score { id: r.u16()?, airport: r.str(8)?, score: r.u32()? as i32, fpm: r.u32()? as i32 },
         _ => return None,
     };
     Some(m)
@@ -307,6 +318,7 @@ mod tests {
             Msg::Roster(vec![RosterEntry { id: 0, name: "Host".into(), aircraft: 0 }, RosterEntry { id: 4, name: "Goose".into(), aircraft: 3 }]),
             Msg::Chat { id: 4, text: "tally ho".into() },
             Msg::Bye { id: 4 },
+            Msg::Score { id: 4, airport: "KSFO".into(), score: 912, fpm: 140 },
         ];
         for m in msgs {
             assert_eq!(decode(&encode(&m)), Some(m.clone()));

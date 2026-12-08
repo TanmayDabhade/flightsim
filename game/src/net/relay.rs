@@ -137,6 +137,12 @@ impl Relay {
                 let m = Msg::Chat { id: p.id, text };
                 self.broadcast(&m, None, true, &mut out);
             }
+            Msg::Score { airport, score, fpm, .. } => {
+                let Some(p) = self.peers.get_mut(&from) else { return out };
+                p.seen = now;
+                let m = Msg::Score { id: p.id, airport, score: score.clamp(0, 1000), fpm };
+                self.broadcast(&m, None, true, &mut out);
+            }
             Msg::Bye { .. } => {
                 if let Some(p) = self.peers.remove(&from) {
                     self.left(p, &mut out);

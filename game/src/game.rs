@@ -210,6 +210,8 @@ pub struct Game {
     pub traffic: Option<String>,
     /// The other pilots (multiplayer), for the tower.
     pub others: Vec<Other>,
+    /// Landings to share (airport ident, score, ft/min); the network sends them for the leaderboard.
+    pub scores_out: Vec<(String, i32, i32)>,
 }
 
 impl Game {
@@ -322,6 +324,7 @@ impl Plugin for GamePlugin {
             outbox: vec![],
             traffic: None,
             others: vec![],
+            scores_out: vec![],
         })
         .add_systems(Startup, setup)
         .add_systems(Update, (keys.in_set(Frame::Input), (events, watch).chain().after(Frame::Input).before(Frame::Follow)));
@@ -613,6 +616,7 @@ fn landing_score(game: &mut Game, set: &AirportSet) -> String {
         save_json("bests.json", &game.bests);
         note = " New best here.";
     }
+    game.scores_out.push((ap.ident.clone(), score, fpm));
     game.outbox.push(format!("landed at {} in the {}: score {score}, {fpm} ft/min", ap.ident, game.aircraft().short));
     format!("{grade} at {}: {fpm} ft/min, {:.1} m off the centerline. Score {score}.{note}", short_name(&ap.name), td.off)
 }

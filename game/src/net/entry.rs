@@ -244,6 +244,9 @@ fn show(
                 None => format!("{who}   ·   Enter to chat"),
             }
         };
+        let board = net.leaderboard();
+        let s = if board.is_empty() || s.is_empty() { s } else { format!("{s}
+{board}") };
         let col = if net.my_id().is_some() { SKY } else { AMBER };
         if t.0 != s {
             t.0 = s;

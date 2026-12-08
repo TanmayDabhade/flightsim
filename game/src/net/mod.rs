@@ -158,6 +158,8 @@ pub struct Net {
     pub placed: bool,
     /// The pilot the camera is watching (Tab), if any.
     pub watching: Option<u16>,
+    /// This session's best landing per pilot: (score, ft/min, airport).
+    pub best: HashMap<u16, (i32, i32, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -197,6 +199,17 @@ impl Net {
             0 => String::new(),
             n => format!("{n} pilot{} · {}", if n == 1 { "" } else { "s" }, self.roster.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", ")),
         }
+    }
+
+    /// "Best landings: Goose 912 KSFO · Ice 870 KOAK", top three.
+    pub fn leaderboard(&self) -> String {
+        let mut v: Vec<(&u16, &(i32, i32, String))> = self.best.iter().collect();
+        v.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+        if v.is_empty() {
+            return String::new();
+        }
+        let top: Vec<String> = v.iter().take(3).map(|(id, (s, _, ap))| format!("{} {s} {ap}", self.name_of(**id))).collect();
+        format!("Best landings: {}", top.join(" · "))
     }
 
     pub fn names(&self) -> String {
@@ -247,6 +260,7 @@ impl Plugin for NetPlugin {
             request,
             placed: false,
             watching: None,
+            best: HashMap::new(),
         })
         .add_plugins((lan::LanPlugin, entry::EntryPlugin, panel::PanelPlugin))
         .add_systems(Update, pump.after(Frame::Input).before(Frame::Follow))
@@ -292,6 +306,13 @@ fn pump(
         && let Some(s) = said.into_iter().last()
     {
         net.request = Some(Request::Chat(s));
+    }
+
+    // landings, for the leaderboard
+    for (airport, score, fpm) in std::mem::take(&mut game.scores_out) {
+        if let Role::Client { server, id: Some(id), .. } = &net.role {
+            net.send(*server, &proto::encode(&Msg::Score { id: *id, airport, score, fpm }));
+        }
     }
 
     // requested changes
@@ -515,6 +536,12 @@ fn pump(
                 let t = sim.time;
                 game.radio(from, text, t);
             }
+            Msg::Score { id, airport, score, fpm } => {
+                let better = net.best.get(&id).is_none_or(|b| score > b.0);
+                if better {
+                    net.best.insert(id, (score, fpm, airport));
+                }
+            }
             Msg::Bye { id } => {
                 if let Some(e) = ents.remove(&id) {
                     commands.entity(e).despawn();
@@ -551,6 +578,7 @@ fn leave(net: &mut Net) {
     }
     // dropping the role stops a hosted relay, which says goodbye to everyone
     net.role = Role::Off;
+    net.best.clear();
     net.socket = None;
     net.roster.clear();
 }
@@ -856,6 +884,17 @@ mod tests {
         assert!(collides(a, a + DVec3::Y * 5.0, 50.0, 0.0));
         assert!(!collides(a, a + DVec3::Y * 5.0, 0.0, 0.0), "parked side by side");
         assert!(!collides(a, a + DVec3::Y * 30.0, 200.0, 200.0));
+    }
+
+    #[test]
+    fn leaderboard_ranks_the_best_three() {
+        let mut net = Net { role: Role::Off, socket: None, roster: vec![], status: String::new(), name: "Me".into(), seq: 0, send_t: 0.0, request: None, placed: false, watching: None, best: HashMap::new() };
+        assert_eq!(net.leaderboard(), "");
+        for (id, s) in [(1u16, 500), (2, 900), (3, 700), (4, 100)] {
+            net.roster.push(RosterEntry { id, name: format!("P{id}"), aircraft: 0 });
+            net.best.insert(id, (s, 200, "KSFO".into()));
+        }
+        assert_eq!(net.leaderboard(), "Best landings: P2 900 KSFO · P3 700 KSFO · P1 500 KSFO");
     }
 
     #[test]
