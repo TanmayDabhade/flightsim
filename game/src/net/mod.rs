@@ -160,7 +160,13 @@ pub struct Net {
     pub watching: Option<u16>,
     /// This session's best landing per pilot: (score, ft/min, airport).
     pub best: HashMap<u16, (i32, i32, String)>,
+    /// After a dropped connection: the server to try again, attempts made, and when to try next.
+    retry: Option<(SocketAddr, u32, f64)>,
 }
+
+/// Tries to get back after a dropped connection, and the pause before each.
+const RETRIES: u32 = 3;
+const RETRY_AFTER: f64 = 3.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
@@ -261,6 +267,7 @@ impl Plugin for NetPlugin {
             placed: false,
             watching: None,
             best: HashMap::new(),
+            retry: None,
         })
         .add_plugins((lan::LanPlugin, entry::EntryPlugin, panel::PanelPlugin))
         .add_systems(Update, pump.after(Frame::Input).before(Frame::Follow))
@@ -315,8 +322,21 @@ fn pump(
         }
     }
 
+    // a dropped connection: try again a few times
+    if !net.active()
+        && net.request.is_none()
+        && let Some((server, n, at)) = net.retry
+        && now >= at
+        && let Ok(s) = open(0)
+    {
+        net.socket = Some(s);
+        net.role = Role::Client { server, id: None, heard: now, hello_t: f64::NEG_INFINITY, hosting: None };
+        net.status = format!("Reconnecting to {server} ({n}/{RETRIES})…");
+    }
+
     // requested changes
     if let Some(req) = net.request.take() {
+        net.retry = None;
         let leaving = matches!(req, Request::Host(_) | Request::Join(_) | Request::Leave);
         if leaving && net.active() {
             leave(&mut net);
@@ -373,6 +393,7 @@ fn pump(
     }
 
     // incoming
+    let mut welcomed = false;
     let mut buf = [0u8; proto::MAX_DATAGRAM * 2];
     while let Some(sock) = &net.socket {
         let (n, from) = match sock.recv_from(&mut buf) {
@@ -397,6 +418,7 @@ fn pump(
                         if id.is_none() && !server.ip().is_loopback() {
                             game.notice(format!("Joined {server} as pilot {mine}"));
                         }
+                        welcomed = true;
                         *id = Some(mine);
                     }
                     Some(Msg::Reject { reason }) => {
@@ -415,6 +437,10 @@ fn pump(
         }
     }
 
+    if welcomed {
+        net.retry = None;
+    }
+
     // housekeeping and our own state
     let due = now - net.send_t >= 1.0 / SEND_HZ;
     let snap = || Snap {
@@ -431,6 +457,7 @@ fn pump(
             | (if game.screen != Screen::Flying { proto::FLAG_IDLE } else { 0 }),
     };
     let mut lost = None;
+    let mut retry = net.retry;
     let name = net.name.clone();
     let seq = net.seq;
     match &mut net.role {
@@ -438,10 +465,22 @@ fn pump(
             let hosted = hosting.as_ref().map(|h| h.port);
             let server = *server;
             if now - *heard > TIMEOUT {
-                lost = Some(if id.is_some() {
-                    format!("Lost the connection to {server}")
-                } else {
-                    format!("Couldn't reach {server}: is the game hosted there, and is UDP port {} open?", server.port())
+                let retrying = retry.map(|r| r.1);
+                lost = Some(match (id.is_some(), retrying) {
+                    (true, _) if hosted.is_none() => {
+                        retry = Some((server, 1, now + RETRY_AFTER));
+                        format!("Lost the connection to {server}; trying again…")
+                    }
+                    (true, _) => format!("Lost the connection to {server}"),
+                    (false, Some(n)) if n < RETRIES => {
+                        retry = Some((server, n + 1, now + RETRY_AFTER));
+                        format!("No answer from {server}; trying again…")
+                    }
+                    (false, Some(_)) => {
+                        retry = None;
+                        format!("Couldn't get back to {server}. Join again from the menu.")
+                    }
+                    (false, None) => format!("Couldn't reach {server}: is the game hosted there, and is UDP port {} open?", server.port()),
                 });
             } else if id.is_none() {
                 if now - *hello_t >= HELLO_EVERY {
@@ -461,6 +500,7 @@ fn pump(
         }
         Role::Off => {}
     }
+    net.retry = retry;
     if due && net.active() {
         net.send_t = now;
         net.seq = net.seq.wrapping_add(1);
@@ -888,7 +928,7 @@ mod tests {
 
     #[test]
     fn leaderboard_ranks_the_best_three() {
-        let mut net = Net { role: Role::Off, socket: None, roster: vec![], status: String::new(), name: "Me".into(), seq: 0, send_t: 0.0, request: None, placed: false, watching: None, best: HashMap::new() };
+        let mut net = Net { role: Role::Off, socket: None, roster: vec![], status: String::new(), name: "Me".into(), seq: 0, send_t: 0.0, request: None, placed: false, watching: None, best: HashMap::new(), retry: None };
         assert_eq!(net.leaderboard(), "");
         for (id, s) in [(1u16, 500), (2, 900), (3, 700), (4, 100)] {
             net.roster.push(RosterEntry { id, name: format!("P{id}"), aircraft: 0 });
