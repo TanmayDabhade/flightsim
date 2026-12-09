@@ -69,6 +69,8 @@ struct Chase {
     last: DVec3,
     /// When the left button last went down, for double-click.
     clicked: f64,
+    /// Ground rumble phase: advances with distance rolled, so speeding up raises its rate without a jump.
+    rumble: f64,
 }
 
 pub struct CameraPlugin;
@@ -78,7 +80,7 @@ impl Plugin for CameraPlugin {
         let pos = app.world().resource::<Focus>().0;
         app.insert_resource(CameraView { ecef: pos, target: pos, up: DVec3::Z, fov_y: FOV_DEG.to_radians(), height_px: 900.0 })
             .init_resource::<Spectate>()
-            .insert_resource(Chase { heading: 0.0, climb: 0.0, init: true, free: false, yaw: 0.0, pitch: 0.2, dist: CHASE_DIST, off: DVec3::ZERO, last: pos, clicked: -1.0 })
+            .insert_resource(Chase { heading: 0.0, climb: 0.0, init: true, free: false, yaw: 0.0, pitch: 0.2, dist: CHASE_DIST, off: DVec3::ZERO, last: pos, clicked: -1.0, rumble: 0.0 })
             .add_systems(Startup, spawn_camera)
             .add_systems(Update, mouse.in_set(Frame::Input))
             .add_systems(Update, follow.in_set(Frame::Follow).after(crate::sim::follow))
@@ -113,8 +115,9 @@ fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         RenderTarget::Image(image.into()),
         Projection::Perspective(PerspectiveProjection { fov: FOV_DEG.to_radians(), near: 0.3, far: 2.0e7, ..default() }),
         AtmosphereSettings { aerial_view_lut_max_distance: 1.5e5, ..default() },
-        // ambient light and reflections from the sky: a small cubemap is plenty and far cheaper than 512²
-        AtmosphereEnvironmentMapLight { size: UVec2::splat(64), ..default() },
+        // ambient light and reflections from the sky: 128² keeps the jet's glossy panels and canopy reflecting a
+        // recognisable sky and horizon (64² smeared them flat) and is still far cheaper than 512²
+        AtmosphereEnvironmentMapLight { size: UVec2::splat(128), ..default() },
         Exposure { ev100: 13.0 },
         Tonemapping::AcesFitted,
         Bloom::NATURAL,
@@ -236,8 +239,25 @@ fn follow(
         cam = geo::to_ecef(cg.lat, cg.lon, floor);
     }
     view.ecef = cam;
-    view.target = pose.pos + to_ecef * DVec3::new(0.0, 1.2, 0.0);
+    chase.rumble += dt * (4.0 + sim.fs.speed * 0.35);
+    view.target = pose.pos + to_ecef * (DVec3::new(0.0, 1.2, 0.0) + rumble(&sim, watched.is_some(), chase.rumble));
     view.up = to_ecef * DVec3::Y;
+}
+
+/// A small shake of the look-at point while rolling: pavement seams and roughness come through the gear, more
+/// on grass, growing with speed. Sums of incommensurate sines, so it never visibly repeats.
+fn rumble(sim: &Sim, spectating: bool, d: f64) -> DVec3 {
+    if spectating || sim.crashed || !sim.fs.on_ground {
+        return DVec3::ZERO;
+    }
+    let v = sim.fs.speed;
+    let amp = (v / 60.0).min(1.0) * if sim.surf.paved() { 0.035 } else { 0.11 };
+    if amp < 1e-4 {
+        return DVec3::ZERO;
+    }
+    let y = (d * 1.0).sin() * 0.5 + (d * 2.71 + 1.3).sin() * 0.3 + (d * 6.13 + 0.4).sin() * 0.2;
+    let x = (d * 0.83 + 2.1).sin() * 0.6 + (d * 3.37).sin() * 0.4;
+    DVec3::new(x * amp * 0.4, y * amp, 0.0)
 }
 
 /// Size the offscreen view to the window times the current scale; nudge the scale down when frames are slow

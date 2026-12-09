@@ -60,6 +60,9 @@ pub struct State {
     pub yaw: f64,
     pub roll: f64,
     pub on_ground: bool,
+    /// Seconds since the wheels left the runway (huge when it never happened). Pitch authority builds up over
+    /// the first few seconds of flight so the nose keeps the rotation's pace instead of snapping up.
+    pub since_liftoff: f64,
     /// The last step's total acceleration (turn compensation and the light aircraft's path following read it).
     acc: DVec3,
 }
@@ -96,6 +99,7 @@ impl State {
             yaw: 0.0,
             roll: 0.0,
             on_ground: false,
+            since_liftoff: 1e9,
             acc: DVec3::ZERO,
         }
     }
@@ -409,7 +413,18 @@ pub fn step_air(s: &mut State, dt: f64) {
             (pt, rt, yt)
         }
     };
-    s.w.x += (pt - s.w.x) * (dt * 7.0).min(1.0);
+    // just after lift-off: cap the commanded pitch rate near the rotation's, opening up over a few seconds,
+    // and ease toward it more gently, so a held full back stick doesn't snap the nose up off the runway
+    s.since_liftoff += dt;
+    let (pt, pitch_ease) = if s.since_liftoff < LIFTOFF_BLEND_S {
+        let x = s.since_liftoff / LIFTOFF_BLEND_S;
+        let k = x * x * (3.0 - 2.0 * x);
+        let cap = ROTATE_RATE * 1.3 + (h.pitch_rate * 1.5) * k;
+        (pt.clamp(-cap, cap), 2.5 + 4.5 * k)
+    } else {
+        (pt, 7.0)
+    };
+    s.w.x += (pt - s.w.x) * (dt * pitch_ease).min(1.0);
     s.w.y += (yt - s.w.y) * (dt * 4.0).min(1.0);
     s.w.z += (rt - s.w.z) * (dt * 9.0).min(1.0);
     // body rotation: pitch about +x, yaw about -y, roll about -z
@@ -456,13 +471,22 @@ fn turn_comp(s: &State, vmag: f64, lift_per_cl: f64, lift: f64, alpha: f64, ld: 
 
 /* ---------- ground ---------- */
 
+/// Peak nose-up rate on the runway with full back stick, rad/s (about 8°/s), and how fast it settles back.
+const ROTATE_RATE: f64 = 0.14;
+const DEROTATE_RATE: f64 = 0.09;
+/// Pitch authority ramps from the rotation rate to full over this many seconds after lift-off.
+const LIFTOFF_BLEND_S: f64 = 3.0;
+
 /// Leave the ground: carry the rolling speed and attitude into the 3-D state.
 pub fn to_air(s: &mut State) {
     set_attitude(s, s.yaw, s.pitch, 0.0);
     s.v = DVec3::new(-s.yaw.sin(), 0.0, -s.yaw.cos()) * s.speed;
     s.v.y = s.v.y.max(s.vs);
-    s.w = DVec3::ZERO;
+    // keep the rotation's pitch rate: zeroing it stopped the nose dead for a frame before the air model
+    // kicked in at full rate
+    s.w = DVec3::new(s.w.x, 0.0, 0.0);
     s.on_ground = false;
+    s.since_liftoff = 0.0;
 }
 
 /// Settle onto the wheels: keep heading, drop roll, carry forward speed.
@@ -497,11 +521,25 @@ pub fn step_ground(s: &mut State, dt: f64, paved: bool, brake: bool) -> f64 {
     s.speed = (v + (push - drag - rolling - if brake { gr.brake } else { 0.0 }) * dt).max(0.0);
     let steer = (s.rud + s.ail * 0.5).clamp(-1.0, 1.0);
     s.yaw -= steer * gr.steer * (v / 4.0).min(1.0) / (1.0 + v / 22.0) * dt;
-    if v > rotate_speed(s) * 0.85 && s.elev > 0.0 {
-        s.pitch = (s.pitch + 0.32 * s.elev * dt).min(gr.max_pitch);
+    // rotation: the pitch rate builds up and dies away smoothly (it was a fixed rate switched on and off)
+    let target = if v > rotate_speed(s) * 0.85 && s.elev > 0.0 {
+        ROTATE_RATE * s.elev
+    } else if s.pitch > 0.0 {
+        -DEROTATE_RATE
     } else {
-        s.pitch = (s.pitch - 0.25 * dt).max(0.0);
+        0.0
+    };
+    s.w.x += (target - s.w.x) * (dt * 3.0).min(1.0);
+    s.pitch += s.w.x * dt;
+    if s.pitch >= gr.max_pitch {
+        s.pitch = gr.max_pitch;
+        s.w.x = s.w.x.min(0.0);
+    } else if s.pitch <= 0.0 {
+        s.pitch = 0.0;
+        s.w.x = s.w.x.max(0.0);
     }
+    s.w.y = 0.0;
+    s.w.z = 0.0;
     s.roll = 0.0;
     s.vs = 0.0;
     s.alpha = s.pitch;
