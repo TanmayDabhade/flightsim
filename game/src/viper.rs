@@ -10,6 +10,7 @@
 use std::f32::consts::FRAC_PI_2;
 
 use bevy::camera::visibility::VisibilityRange;
+use bevy::gltf::GltfMaterialName;
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use bevy::world_serialization::WorldInstanceReady;
@@ -123,8 +124,19 @@ pub fn spawn_viper(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mu
     let to_ours = Transform::from_xyz(0.0, -GEAR_H, 0.0).with_rotation(Quat::from_rotation_y(-FRAC_PI_2));
     for (scene, range) in [(&scenes.near, VisibilityRange::abrupt(0.0, SWITCH_M)), (&scenes.far, VisibilityRange::abrupt(SWITCH_M, 1.0e9))] {
         commands.spawn((WorldAssetRoot(scene.clone()), to_ours, Visibility::default(), ChildOf(root))).observe(
-            move |ready: On<WorldInstanceReady>, kids: Query<&Children>, names: Query<&Name>, drawn: Query<(), With<Mesh3d>>, mut commands: Commands| {
+            move |ready: On<WorldInstanceReady>,
+                  kids: Query<&Children>,
+                  names: Query<&Name>,
+                  drawn: Query<(), With<Mesh3d>>,
+                  looks: Query<(&GltfMaterialName, &MeshMaterial3d<StandardMaterial>)>,
+                  mut mats: ResMut<Assets<StandardMaterial>>,
+                  mut commands: Commands| {
                 for e in kids.iter_descendants(ready.entity) {
+                    if let Ok((name, mat)) = looks.get(e)
+                        && let Some(mut m) = mats.get_mut(&mat.0)
+                    {
+                        touch_up(name.0.as_str(), &mut m);
+                    }
                     if let Some(j) = names.get(e).ok().and_then(|n| joint(n.as_str())) {
                         commands.entity(e).insert((j, PartOf(root)));
                     }
@@ -149,6 +161,28 @@ pub fn spawn_viper(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mu
         commands.spawn((Mesh3d(meshes.add(cone_z(r, 1.0, 20).into_mesh())), MeshMaterial3d(m), Transform::default(), ChildOf(fg), Part::Flame { core }, PartOf(root), NotShadowCaster));
     }
     root
+}
+
+/// Adjusts a few of the asset's materials for our renderer. The canopy's glTF transmission needs Bevy's
+/// screen-space transmission pass, which we don't run, so it came out murky: make it plain tinted glass that
+/// mirrors the sky. The navigation lights glow instead of being painted red and green. Safe to repeat.
+fn touch_up(name: &str, m: &mut StandardMaterial) {
+    match name {
+        "Canopy tinted glass" => {
+            m.specular_transmission = 0.0;
+            m.diffuse_transmission = 0.0;
+            m.base_color = Color::srgba(0.10, 0.12, 0.10, 0.42);
+            m.alpha_mode = AlphaMode::Blend;
+            m.perceptual_roughness = 0.04;
+            m.metallic = 0.0;
+            m.reflectance = 0.7;
+        }
+        "Port navigation" | "Starboard navigation" => {
+            // nits: bright enough to read in daylight at our exposure without blooming into a blob
+            m.emissive = m.base_color.to_linear() * 12_000.0;
+        }
+        _ => {}
+    }
 }
 
 /// Moves each aircraft's joints to its controls and gear.

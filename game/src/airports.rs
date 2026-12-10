@@ -19,6 +19,7 @@ use serde::Deserialize;
 
 use crate::geo;
 use crate::origin::EcefAnchor;
+use crate::pavement::{self, Finish, PavementMaterial};
 
 /// Pavement surfaces sit this far above the airport elevation (terrain under them is flattened to it).
 const APRON_H: f64 = 0.20;
@@ -598,9 +599,18 @@ impl AirportSet {
 struct Buf {
     pos: Vec<[f32; 3]>,
     nrm: Vec<[f32; 3]>,
+    /// Linear RGB; alpha carries how much tyre rubber lies there (0..1), which the pavement shader streaks.
     col: Vec<[f32; 4]>,
+    /// Airport-frame metres (x east, y north): the pavement shader's texture coordinates.
+    uv: Vec<[f32; 2]>,
+    /// Lane coordinates for wear: x metres along the strip, y across it from -1 (left edge) to 1; `NO_LANE`
+    /// off any strip.
+    lane: Vec<[f32; 2]>,
     idx: Vec<u32>,
 }
+
+/// `Buf::lane` for surfaces that are not a strip (aprons, roofs): far outside any lane.
+const NO_LANE: [f32; 2] = [0.0, 9.0];
 
 /// sRGB colour to the linear RGBA a vertex colour attribute wants.
 fn rgb(r: f32, g: f32, b: f32) -> [f32; 4] {
@@ -625,18 +635,25 @@ impl Put<'_> {
     }
 
     fn vert(&self, b: &mut Buf, p: DVec2, h: f64, n: DVec3, c: [f32; 4]) -> u32 {
+        self.vert_lane(b, p, h, n, c, NO_LANE)
+    }
+
+    fn vert_lane(&self, b: &mut Buf, p: DVec2, h: f64, n: DVec3, c: [f32; 4], lane: [f32; 2]) -> u32 {
         b.pos.push((self.ap.ecef(p, self.ap.elev + h) - self.center).as_vec3().to_array());
         b.nrm.push(n.as_vec3().to_array());
         b.col.push(c);
+        b.uv.push([p.x as f32, p.y as f32]);
+        b.lane.push(lane);
         b.pos.len() as u32 - 1
     }
 
-    /// A flat quad at height `h`, any winding (it's made counter-clockwise from above).
-    fn quad(&self, b: &mut Buf, mut q: [DVec2; 4], h: f64, c: [f32; 4]) {
+    /// A flat quad at height `h`, any winding (it's made counter-clockwise from above); `lane` gives each
+    /// corner's lane coordinates.
+    fn quad(&self, b: &mut Buf, mut q: [DVec2; 4], h: f64, c: [f32; 4], lane: impl Fn(DVec2) -> [f32; 2]) {
         if cross(q[2] - q[0], q[3] - q[1]) < 0.0 {
             q.reverse();
         }
-        let i: Vec<u32> = q.iter().map(|p| self.vert(b, *p, h, self.up(*p), c)).collect();
+        let i: Vec<u32> = q.iter().map(|p| self.vert_lane(b, *p, h, self.up(*p), c, lane(*p))).collect();
         b.idx.extend_from_slice(&[i[0], i[1], i[2], i[0], i[2], i[3]]);
     }
 
@@ -649,21 +666,24 @@ impl Put<'_> {
         let d = (z - a) / len;
         let r = DVec2::new(d.y, -d.x) * hw;
         let n = (len / MAX_PIECE).ceil().max(1.0) as usize;
+        let rn = DVec2::new(d.y, -d.x);
+        let lane = |p: DVec2| [(p - a).dot(d) as f32, ((p - a).dot(rn) / hw) as f32];
         for k in 0..n {
             let p0 = a + d * (len * k as f64 / n as f64);
             let p1 = a + d * (len * (k + 1) as f64 / n as f64);
-            self.quad(b, [p0 - r, p1 - r, p1 + r, p0 + r], h, c);
+            self.quad(b, [p0 - r, p1 - r, p1 + r, p0 + r], h, c, &lane);
         }
     }
 
     fn disc(&self, b: &mut Buf, p: DVec2, r: f64, h: f64, c: [f32; 4]) {
         let n = self.up(p);
-        let mid = self.vert(b, p, h, n, c);
+        // across-lane coordinate runs from 0 at the middle to 1 at the rim, matching the bands it joins
+        let mid = self.vert_lane(b, p, h, n, c, [0.0, 0.0]);
         let k = 10;
         let first = b.pos.len() as u32;
         for i in 0..k {
             let a = std::f64::consts::TAU * i as f64 / k as f64;
-            self.vert(b, p + DVec2::new(a.cos(), a.sin()) * r, h, n, c);
+            self.vert_lane(b, p + DVec2::new(a.cos(), a.sin()) * r, h, n, c, [0.0, 1.0]);
         }
         for i in 0..k {
             b.idx.extend_from_slice(&[mid, first + i, first + (i + 1) % k]);
@@ -774,7 +794,8 @@ fn build(ap: &Airport) -> Meshes {
     let put = Put { ap, center };
     let mut m = Meshes { asphalt: Buf::default(), concrete: Buf::default(), white: Buf::default(), yellow: Buf::default(), buildings: Buf::default(), center };
     let asphalt = rgb(0.23, 0.23, 0.24);
-    let taxi = rgb(0.27, 0.27, 0.27);
+    let mut taxi = rgb(0.27, 0.27, 0.27);
+    taxi[3] = 0.15; // a little rubber along taxiway centrelines (alpha is rubber to the pavement shader)
     let white = rgb(0.86, 0.86, 0.84);
     let yellow = rgb(0.85, 0.66, 0.12);
 
@@ -808,7 +829,9 @@ fn build(ap: &Airport) -> Meshes {
             for (j, &t) in ts.iter().enumerate() {
                 let dark = if (1..=3).contains(&j) { rubber(s) as f32 * if j == 2 { 0.45 } else { 0.3 } } else { 0.0 };
                 let p = f.at(s, t);
-                put.vert(&mut m.asphalt, p, RUNWAY_H, put.up(p), shade(asphalt, 1.0 - dark));
+                let mut c = shade(asphalt, 1.0 - dark * 0.6); // the shader's streaks add the rest
+                c[3] = (dark / 0.45).min(1.0);
+                put.vert_lane(&mut m.asphalt, p, RUNWAY_H, put.up(p), c, [s as f32, (t / hw) as f32]);
             }
         }
         let cols = ts.len() as u32;
@@ -904,6 +927,8 @@ impl Buf {
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.pos);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.nrm);
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.col);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uv);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, self.lane);
         mesh.insert_indices(Indices::U32(self.idx));
         mesh
     }
@@ -921,7 +946,13 @@ impl Plugin for AirportsPlugin {
 }
 
 /// Build and place every airport's models. Run once, by the loader.
-pub fn spawn(mut commands: Commands, airports: Res<Airports>, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>) {
+pub fn spawn(
+    mut commands: Commands,
+    airports: Res<Airports>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut paves: ResMut<Assets<PavementMaterial>>,
+) {
     let surface = |rough: f32| StandardMaterial {
         base_color: Color::WHITE,
         perceptual_roughness: rough,
@@ -929,33 +960,18 @@ pub fn spawn(mut commands: Commands, airports: Res<Airports>, mut meshes: ResMut
         cull_mode: None,
         ..default()
     };
-    let pave = mats.add(surface(0.93));
-    let paint = mats.add(surface(0.6));
+    let asphalt = paves.add(pavement::material(surface(0.9), Finish::Asphalt));
+    let concrete = paves.add(pavement::material(surface(0.85), Finish::Concrete));
+    let paint = paves.add(pavement::material(surface(0.6), Finish::Paint));
     let walls = mats.add(StandardMaterial { double_sided: true, ..surface(0.75) });
     for ap in &airports.0.list {
         let m = build(ap);
         let center = m.center;
-        let mut put = |buf: Buf, mat: &Handle<StandardMaterial>, range: f32, shadows: bool| {
-            if buf.idx.is_empty() {
-                return;
-            }
-            let mut e = commands.spawn((
-                Mesh3d(meshes.add(buf.mesh())),
-                MeshMaterial3d(mat.clone()),
-                EcefAnchor(center),
-                Transform::default(),
-                Visibility::default(),
-                VisibilityRange::abrupt(0.0, range),
-            ));
-            if !shadows {
-                e.insert(NotShadowCaster);
-            }
-        };
-        put(m.concrete, &pave, 90_000.0, false);
-        put(m.asphalt, &pave, 90_000.0, false);
-        put(m.white, &paint, 12_000.0, false);
-        put(m.yellow, &paint, 4_000.0, false);
-        put(m.buildings, &walls, 50_000.0, true);
+        piece(&mut commands, &mut meshes, m.concrete, &concrete, center, 90_000.0, false);
+        piece(&mut commands, &mut meshes, m.asphalt, &asphalt, center, 90_000.0, false);
+        piece(&mut commands, &mut meshes, m.white, &paint, center, 12_000.0, false);
+        piece(&mut commands, &mut meshes, m.yellow, &paint, center, 4_000.0, false);
+        piece(&mut commands, &mut meshes, m.buildings, &walls, center, 50_000.0, true);
         info!(
             "airport {} ({}): {} runways, {} taxiways, {} aprons, {} buildings",
             ap.ident,
@@ -965,6 +981,25 @@ pub fn spawn(mut commands: Commands, airports: Res<Airports>, mut meshes: ResMut
             ap.aprons.len(),
             ap.buildings.len()
         );
+    }
+}
+
+/// One of an airport's meshes, anchored at its centre and drawn out to `range` metres.
+#[allow(clippy::too_many_arguments)]
+fn piece<M: Material>(commands: &mut Commands, meshes: &mut Assets<Mesh>, buf: Buf, mat: &Handle<M>, center: DVec3, range: f32, shadows: bool) {
+    if buf.idx.is_empty() {
+        return;
+    }
+    let mut e = commands.spawn((
+        Mesh3d(meshes.add(buf.mesh())),
+        MeshMaterial3d(mat.clone()),
+        EcefAnchor(center),
+        Transform::default(),
+        Visibility::default(),
+        VisibilityRange::abrupt(0.0, range),
+    ));
+    if !shadows {
+        e.insert(NotShadowCaster);
     }
 }
 
@@ -1029,9 +1064,15 @@ mod tests {
             assert!(!b.idx.is_empty());
             assert_eq!(b.pos.len(), b.nrm.len());
             assert_eq!(b.pos.len(), b.col.len());
+            assert_eq!(b.pos.len(), b.uv.len());
+            assert_eq!(b.pos.len(), b.lane.len());
             assert!(b.idx.iter().all(|&i| (i as usize) < b.pos.len()));
             assert!(b.pos.iter().all(|p| p.iter().all(|v| v.is_finite() && v.abs() < 5000.0)));
         }
+        // rubber (vertex alpha) stays in 0..1, and taxiways carry far less than a touchdown zone
+        assert!(m.asphalt.col.iter().all(|c| (0.0..=1.0).contains(&c[3])));
+        assert!(m.asphalt.col.iter().any(|c| c[3] > 0.9), "the touchdown zones carry rubber");
+        assert!(m.asphalt.col.iter().any(|c| (c[3] - 0.15).abs() < 1e-6), "taxiways carry a little");
         // flat pieces face up: their normals point away from the Earth's centre like the centre's own up
         let up = geo::enu(37.6, -122.3).2.as_vec3();
         assert!(m.asphalt.nrm.iter().all(|n| Vec3::from(*n).dot(up) > 0.999));

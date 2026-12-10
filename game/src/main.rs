@@ -6,6 +6,7 @@ mod airports;
 mod boot;
 mod camera;
 mod canvas;
+mod clouds;
 mod craft;
 mod efb;
 mod flight;
@@ -19,6 +20,7 @@ mod menu;
 mod net;
 mod origin;
 mod pacing;
+mod pavement;
 mod plan;
 mod sim;
 mod sky;
@@ -73,6 +75,8 @@ fn main() {
         ))
         .add_plugins((
             airports::AirportsPlugin,
+            pavement::PavementPlugin,
+            clouds::CloudsPlugin,
             taxi::TaxiPlugin,
             jet::JetPlugin,
             viper::ViperPlugin,
