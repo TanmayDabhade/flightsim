@@ -33,7 +33,11 @@ REPO = HERE.parent.parent
 CACHE = HERE / "cache"
 
 ETOPO_URL = "https://www.ngdc.noaa.gov/thredds/fileServer/global/ETOPO2022/60s/60s_surface_elev_netcdf/ETOPO_2022_v1_60s_N90W180_surface.nc"
-BLUE_MARBLE_URL = "https://eoimages.gsfc.nasa.gov/images/imagerecords/74000/74092/world.200407.3x21600x10800.jpg"
+# NASA moved Visible Earth to science.nasa.gov; the old eoimages host is unreachable from some networks
+BLUE_MARBLE_URLS = [
+    "https://assets.science.nasa.gov/content/dam/science/esd/eo/images/bmng/bmng-base/july/world.200407.3x21600x10800.jpg",
+    "https://eoimages.gsfc.nasa.gov/images/imagerecords/74000/74092/world.200407.3x21600x10800.jpg",
+]
 COP_URL = "https://copernicus-dem-30m.s3.amazonaws.com/{n}/{n}.tif"
 COP_WBM_URL = "https://copernicus-dem-30m.s3.amazonaws.com/{n}/AUXFILES/{m}_WBM.tif"
 STAC_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
@@ -54,14 +58,24 @@ def log(*a):
 
 
 def fetch(url, dest):
-    """Download with curl (python.org builds on macOS often lack CA certificates), resumable."""
+    """Download with curl (python.org builds on macOS often lack CA certificates), resumable. `url` may be a list
+    of mirrors, tried in order."""
     dest = pathlib.Path(dest)
     if dest.exists() and dest.stat().st_size > 0:
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
-    log("download", url)
-    subprocess.run(["curl", "-fL", "--retry", "3", "-C", "-", "-o", str(part), url], check=True)
+    urls = [url] if isinstance(url, str) else list(url)
+    for i, u in enumerate(urls):
+        log("download", u)
+        try:
+            subprocess.run(["curl", "-fL", "--retry", "3", "--connect-timeout", "30", "-C", "-", "-o", str(part), u], check=True)
+            break
+        except subprocess.CalledProcessError:
+            part.unlink(missing_ok=True)  # a partial file from one mirror must not be resumed from another
+            if i == len(urls) - 1:
+                raise
+            log("failed; trying the next mirror")
     part.rename(dest)
     return dest
 
@@ -171,7 +185,7 @@ def blue_marble():
     from PIL import Image
 
     Image.MAX_IMAGE_PIXELS = None
-    p = fetch(BLUE_MARBLE_URL, CACHE / "world.200407.3x21600x10800.jpg")
+    p = fetch(BLUE_MARBLE_URLS, CACHE / "world.200407.3x21600x10800.jpg")
     return Image.open(p).convert("RGB")
 
 
@@ -258,18 +272,30 @@ class Heights:
         return h, np.clip(np.round(water * 255), 0, 255).astype(np.uint8)
 
 
+def replace_atomically(p, write):
+    """Write a tile under a temporary name, then swap it in whole: the game may be reading tiles while they are
+    built, and must never see half a file."""
+    p = pathlib.Path(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+    try:
+        write(tmp)
+        os.replace(tmp, p)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def write_dem(out, heights, z, x, y, force):
     p = tile_file(out, "dem", z, x, y, "bin")
     if p.exists() and not force:
         return
-    p.parent.mkdir(parents=True, exist_ok=True)
     h, w = heights.tile(z, x, y)
-    p.write_bytes(tk.encode_dem(h, w))
+    data = tk.encode_dem(h, w)
+    replace_atomically(p, lambda t: t.write_bytes(data))
 
 
 def save_jpg(img, p):
-    p.parent.mkdir(parents=True, exist_ok=True)
-    img.save(p, quality=86)
+    replace_atomically(p, lambda t: img.save(t, format="JPEG", quality=86))
 
 
 # ---------------------------------------------------------------------------------------------------------

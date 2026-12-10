@@ -11,7 +11,7 @@ use bevy::math::{DQuat, DVec3};
 use bevy::prelude::*;
 
 use crate::aircraft::{Aircraft, Class};
-use crate::airports::{AirportSet, Airports, Pave, PAVE_H};
+use crate::airports::{AirportSet, Airports, Pave};
 use crate::craft::{Anim, Player, Pose};
 use crate::flight::{self, State, G};
 use crate::game::{Game, Screen};
@@ -175,7 +175,7 @@ pub fn surface(cache: &TileCache, airports: &AirportSet, lat: f64, lon: f64) -> 
     if let Some((i, p)) = airports.pavement(lat, lon) {
         let ap = &airports.list[i];
         let runway = if p == Pave::Runway { ap.runway_at(ap.local(lat, lon)) } else { None };
-        return Surface { h: ap.elev + PAVE_H, under: Under::Pavement(p), airport: Some(i), runway };
+        return Surface { h: ap.elev + p.height(), under: Under::Pavement(p), airport: Some(i), runway };
     }
     let h = cache.ground_height(lat, lon).unwrap_or(0.0).max(0.0);
     let water = cache.water(lat, lon).unwrap_or(0.0) > 0.5;
@@ -254,7 +254,8 @@ fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, ai
         let here = surface(&cache, airports, g.lat, g.lon);
         s.pos = geo::to_ecef(g.lat, g.lon, here.h + gear_h);
         s.surf = here;
-        if lift > G * 1.02 && s.fs.elev > 0.0 {
+        // the wing carries the weight: it flies, whether or not the stick is still back
+        if lift > G * 1.02 {
             if !here.on_runway() {
                 s.crash("Take off from a runway, not the taxiway.");
                 return;
@@ -281,6 +282,7 @@ fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, ai
         return;
     }
 
+    s.fs.agl = g.h - gear_h - s.surf.h;
     flight::step_air(&mut s.fs, dt);
     let lim = &s.fs.ac.limits;
     if s.fs.ac.class == Class::Prop && (s.fs.gload > lim.g_max * 1.5 || s.fs.gload < lim.g_min * 1.5) {

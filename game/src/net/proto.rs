@@ -10,7 +10,7 @@ use bevy::math::{DQuat, DVec3};
 use crate::craft::Anim;
 
 pub const MAGIC: [u8; 2] = *b"CI";
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 pub const DEFAULT_PORT: u16 = 47_800;
 /// Seconds without a datagram before a peer (or the relay, seen from a client) is dropped.
 pub const TIMEOUT: f64 = 6.0;
@@ -159,6 +159,7 @@ fn put_anim(w: &mut W, a: &Anim) {
     w.unit(a.hook, 0.0, 1.0);
     w.unit(a.thrust, 0.0, 1.0);
     w.unit(a.burner, 0.0, 1.0);
+    w.unit(a.vapor, 0.0, 1.0);
 }
 
 fn get_anim(r: &mut R) -> Option<Anim> {
@@ -171,6 +172,7 @@ fn get_anim(r: &mut R) -> Option<Anim> {
         hook: r.unit(0.0, 1.0)?,
         thrust: r.unit(0.0, 1.0)?,
         burner: r.unit(0.0, 1.0)?,
+        vapor: r.unit(0.0, 1.0)?,
     })
 }
 
@@ -292,7 +294,7 @@ mod tests {
             pos: DVec3::new(-2_700_000.123, -4_290_000.5, 3_860_000.25),
             vel: DVec3::new(100.0, -5.0, 20.0),
             q: DQuat::from_rotation_y(0.4) * DQuat::from_rotation_x(0.1),
-            anim: Anim { elev: 0.5, ail: -1.0, rud: 0.0, flap_deg: 30.0, gear: 1.0, hook: 0.0, thrust: 0.8, burner: 0.0 },
+            anim: Anim { elev: 0.5, ail: -1.0, rud: 0.0, flap_deg: 30.0, gear: 1.0, hook: 0.0, thrust: 0.8, burner: 0.0, vapor: 0.6 },
             aircraft: 2,
             flags: FLAG_ON_GROUND,
         }
@@ -306,7 +308,7 @@ mod tests {
         assert!((d.vel - s.vel).length() < 1e-3);
         assert!(d.q.angle_between(s.q) < 1e-5);
         assert!((d.anim.elev - 0.5).abs() < 0.01 && (d.anim.ail + 1.0).abs() < 0.01 && (d.anim.flap_deg - 30.0).abs() < 0.2);
-        assert!((d.anim.thrust - 0.8).abs() < 0.01 && d.anim.gear == 1.0);
+        assert!((d.anim.thrust - 0.8).abs() < 0.01 && d.anim.gear == 1.0 && (d.anim.vapor - 0.6).abs() < 0.01);
     }
 
     #[test]

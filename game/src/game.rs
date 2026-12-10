@@ -404,6 +404,8 @@ pub fn reset(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
             let d = toward - p;
             let hdg = (d.x.atan2(d.y).to_degrees() + 360.0) % 360.0;
             let (lat, lon) = ap.geo_of(p);
+            // stands are on the apron, which sits lower than the runway
+            let ground = ap.elev + Pave::Apron.height();
             let surf = Surface { h: ground, under: Under::Pavement(Pave::Apron), airport: Some(ai), runway: None };
             *ctx.sim = Sim::parked(ac, lat, lon, ground, hdg, surf);
             game.stand = Some((ai, si));

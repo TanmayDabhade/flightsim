@@ -1,8 +1,8 @@
 //! The single-seat twin-tail carrier fighter, ported from src/jet.js: nose toward -Z, wheels touching y = -1.6.
 //! Control surfaces sit on hinge pivots; gear, hook, flames and lights animate. Any number can be spawned with
 //! `spawn_jet`: each follows its own `Pose` and `Anim` (craft.rs), and they share meshes and materials.
-//! The light aircraft get their own high-wing model (`spawn_prop`) and the F-16C its authored asset (viper.rs);
-//! `spawn_craft` picks by `Look`, and our own aircraft's model is swapped when the type changes.
+//! The light aircraft get their own high-wing model (`spawn_prop`); the F-16C and F/A-18F their authored assets
+//! (authored.rs, viper.rs, super_hornet.rs). `spawn_craft` picks by `Look`, and our own aircraft's model is swapped when the type changes.
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -14,7 +14,9 @@ use crate::craft::{Anim, Player, Pose};
 use crate::origin::{Frame, RenderOrigin};
 use crate::aircraft::{self, Aircraft, Class};
 use crate::sim::Sim;
-use crate::viper::{spawn_viper, ViperScenes};
+use crate::authored::{spawn_authored, Scenes};
+use crate::super_hornet::SUPER_HORNET;
+use crate::viper::VIPER;
 
 /// Fuselage stations: z, half-width, top, bottom, centre y, superellipse exponent.
 const FUS: [[f32; 6]; 15] = [
@@ -51,6 +53,8 @@ pub(crate) enum Part {
     Hook,
     Gear,
     Flame { core: bool },
+    /// The `k`th shock diamond in the afterburner plume of a nozzle of radius `r`.
+    Diamond { k: u8, r: f32 },
     Strobe,
     /// A propeller, turning about the aircraft's Z axis faster with more throttle.
     Prop,
@@ -63,6 +67,8 @@ pub enum Look {
     Hornet,
     /// The F-16C asset (viper.rs).
     Viper,
+    /// The F/A-18F asset (super_hornet.rs).
+    SuperHornet,
     /// The high-wing light aircraft built here.
     Light,
 }
@@ -72,6 +78,7 @@ impl Look {
         match ac.class {
             Class::Prop => Look::Light,
             Class::Jet if ac.id == aircraft::F16.id => Look::Viper,
+            Class::Jet if ac.id == aircraft::F18F.id => Look::SuperHornet,
             Class::Jet => Look::Hornet,
         }
     }
@@ -86,22 +93,41 @@ pub struct Model(pub Look);
 struct Hinge(Quat);
 
 /// Each aircraft's own exhaust materials: their glow follows its throttle.
-#[derive(Component)]
+#[derive(Component, Clone, Default)]
 pub(crate) struct Glow {
+    /// The nozzle's inside, glowing with heat.
     pub(crate) burner: Handle<StandardMaterial>,
     pub(crate) flame_outer: Handle<StandardMaterial>,
     pub(crate) flame_core: Handle<StandardMaterial>,
+    /// The afterburner's shock diamonds.
+    pub(crate) diamond: Handle<StandardMaterial>,
     /// The thrust and afterburner the materials were last set for.
     pub(crate) shown: Option<(f32, f32)>,
 }
 
-/// A new aircraft's own exhaust materials: the nozzle's afterburner glow, the outer flame and its core.
-pub(crate) fn exhaust_mats(mats: &mut Assets<StandardMaterial>) -> (Handle<StandardMaterial>, Handle<StandardMaterial>, Handle<StandardMaterial>) {
+/// A new aircraft's own exhaust materials.
+pub(crate) fn exhaust_mats(mats: &mut Assets<StandardMaterial>) -> Glow {
     let burner = mats.add(StandardMaterial { base_color: hex(0x2a2522), perceptual_roughness: 0.5, metallic: 0.7, ..default() });
     let mut glow = |c: LinearRgba| mats.add(StandardMaterial { base_color: c.into(), unlit: true, alpha_mode: AlphaMode::Add, double_sided: true, cull_mode: None, ..default() });
     let flame_outer = glow(LinearRgba::new(4.0, 1.2, 0.3, 0.5));
     let flame_core = glow(LinearRgba::new(1.6, 2.4, 4.0, 0.7));
-    (burner, flame_outer, flame_core)
+    let diamond = glow(LinearRgba::new(6.0, 3.6, 2.4, 0.0));
+    Glow { burner, flame_outer, flame_core, diamond, shown: None }
+}
+
+/// Shock diamonds per plume.
+const DIAMONDS: u8 = 4;
+
+/// The flame out of one nozzle of radius `r`, under `parent` (at the nozzle's exit, pointing aft along +Z): the
+/// outer flame and its core, which stretch with thrust, and the afterburner's shock diamonds.
+pub(crate) fn spawn_flame(commands: &mut Commands, meshes: &mut Assets<Mesh>, parent: Entity, root: Entity, r: f32, glow: &Glow) {
+    for (radius, core, m) in [(r, false, &glow.flame_outer), (r * 0.63, true, &glow.flame_core)] {
+        commands.spawn((Mesh3d(meshes.add(cone_z(radius, 1.0, 20).into_mesh())), MeshMaterial3d(m.clone()), Transform::default(), ChildOf(parent), Part::Flame { core }, PartOf(root), NotShadowCaster));
+    }
+    let blob = meshes.add(Sphere::new(1.0).mesh().uv(12, 8));
+    for k in 0..DIAMONDS {
+        commands.spawn((Mesh3d(blob.clone()), MeshMaterial3d(glow.diamond.clone()), Transform::default(), Visibility::Hidden, ChildOf(parent), Part::Diamond { k, r }, PartOf(root), NotShadowCaster));
+    }
 }
 
 impl Glow {
@@ -147,8 +173,9 @@ pub struct JetKit {
     meshes: Vec<Handle<Mesh>>,
     /// The light aircraft's meshes, shared the same way.
     prop_meshes: Vec<Handle<Mesh>>,
-    /// The F-16C asset, once `spawn_player` has asked for it.
-    viper: ViperScenes,
+    /// The authored assets, once `spawn_player` has asked for them.
+    viper: Scenes,
+    super_hornet: Scenes,
 }
 
 impl JetKit {
@@ -196,7 +223,7 @@ impl JetKit {
             skin, skin_flat, dark, intake, metal, tyre, hub, strut_m, white, frame, pit, helmet, visor, suit, radome, yellow, glass,
             nav_red, nav_green, nav_white,
         };
-        Self { mats, meshes: vec![], prop_meshes: vec![], viper: ViperScenes::default() }
+        Self { mats, meshes: vec![], prop_meshes: vec![], viper: Scenes::default(), super_hornet: Scenes::default() }
     }
 }
 
@@ -210,7 +237,8 @@ impl Plugin for JetPlugin {
 
 fn spawn_player(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>, assets: Res<AssetServer>, sim: Res<Sim>) {
     let mut kit = JetKit::new(&mut mats);
-    kit.viper = ViperScenes::load(&assets);
+    kit.viper = Scenes::load(&assets, &VIPER);
+    kit.super_hornet = Scenes::load(&assets, &SUPER_HORNET);
     let (pos, q) = sim.pose(1.0);
     let e = spawn_craft(&mut commands, &mut meshes, &mut mats, &mut kit, Look::of(sim.fs.ac), Pose { pos, q }, Anim::from_sim(&sim));
     commands.entity(e).insert(Player);
@@ -222,10 +250,14 @@ fn spawn_player(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ma
 pub fn spawn_craft(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut Assets<StandardMaterial>, kit: &mut JetKit, look: Look, pose: Pose, anim: Anim) -> Entity {
     let e = match look {
         Look::Hornet => spawn_jet(commands, meshes, mats, kit, pose, anim),
-        Look::Viper => spawn_viper(commands, meshes, mats, &kit.viper, pose, anim),
+        Look::Viper => spawn_authored(commands, meshes, mats, &VIPER, &kit.viper, pose, anim),
+        Look::SuperHornet => spawn_authored(commands, meshes, mats, &SUPER_HORNET, &kit.super_hornet, pose, anim),
         Look::Light => spawn_prop(commands, meshes, mats, kit, pose, anim),
     };
     commands.entity(e).insert(Model(look));
+    if let Some(p) = crate::fx::FxPoints::of(look) {
+        commands.entity(e).insert(p);
+    }
     e
 }
 
@@ -254,15 +286,14 @@ fn swap_player(
 /// the jet, fixed tricycle gear, wing struts, a two-blade propeller, and the same moving surfaces.
 pub fn spawn_prop(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut Assets<StandardMaterial>, kit: &mut JetKit, pose: Pose, anim: Anim) -> Entity {
     let Mats { white, dark, tyre, hub, strut_m, glass, nav_red, nav_green, nav_white, metal, .. } = kit.mats.clone();
-    // the exhaust materials the animation expects; a prop has no flame, so these are never seen
-    let dummy = mats.add(StandardMaterial::default());
+    // a prop has no flame, so it needs no exhaust materials
     let stripe = mats.add(StandardMaterial { base_color: hex(0x1f4e8c), perceptual_roughness: 0.5, double_sided: true, cull_mode: None, ..default() });
     let root = commands
         .spawn((
             JetRoot,
             pose,
             anim,
-            Glow { burner: dummy.clone(), flame_outer: dummy.clone(), flame_core: dummy, shown: None },
+            Glow::default(),
             Transform::default(),
             Visibility::default(),
         ))
@@ -437,14 +468,15 @@ pub fn spawn_jet(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut 
         skin, skin_flat, dark, intake, metal, tyre, hub, strut_m, white, frame, pit, helmet, visor, suit, radome, yellow, glass,
         nav_red, nav_green, nav_white,
     } = kit.mats.clone();
-    let (burner, flame_outer, flame_core) = exhaust_mats(mats);
+    let glow = exhaust_mats(mats);
+    let burner = glow.burner.clone();
 
     let root = commands
         .spawn((
             JetRoot,
             pose,
             anim,
-            Glow { burner: burner.clone(), flame_outer: flame_outer.clone(), flame_core: flame_core.clone(), shown: None },
+            glow.clone(),
             Transform::default(),
             Visibility::default(),
         ))
@@ -574,10 +606,7 @@ pub fn spawn_jet(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut 
         b.put(root, tube(0.435, 0.465, 0.96, 12).into_mesh(), &metal, Transform::from_xyz(x, -0.02, 8.44).with_rotation(along));
         b.put(root, Cylinder::new(0.39, 0.01).mesh().resolution(20).build(), &burner, Transform::from_xyz(x, -0.02, 8.2).with_rotation(along));
         let fg = b.group(root, Transform::from_xyz(x, -0.02, 8.9));
-        for (r, core, m) in [(0.38, false, &flame_outer), (0.24, true, &flame_core)] {
-            let e = b.put(fg, cone_z(r, 1.0, 20).into_mesh(), m, Transform::default());
-            b.commands.entity(e).insert((Part::Flame { core }, PartOf(root), NotShadowCaster));
-        }
+        spawn_flame(b.commands, b.meshes, fg, root, 0.38, &glow);
     }
 
     /* canopy */
@@ -663,6 +692,14 @@ fn animate(
                 let w = if core { 1.0 } else { 0.8 + ab * 0.25 };
                 tf.scale = Vec3::new(w, w, len);
             }
+            Part::Diamond { k, r } => {
+                // standing shocks in the burner's plume, evenly spaced and fading downstream
+                *vis = if ab > 0.05 { Visibility::Inherited } else { Visibility::Hidden };
+                let k = k as f32;
+                let size = r * (0.42 - 0.07 * k) * (0.6 + 0.4 * ab) * (0.95 + 0.1 * (t * 41.0 + k).sin());
+                tf.translation = Vec3::Z * r * (1.0 + 1.35 * k) * (0.8 + 0.4 * ab);
+                tf.scale = Vec3::new(size, size, size * 1.5);
+            }
             Part::Strobe => *vis = if strobe { Visibility::Inherited } else { Visibility::Hidden },
             // idle about 1.5 turns a second, full power about 9: fast enough to blur at a glance
             Part::Prop => tf.rotation = Quat::from_rotation_z(t * (9.0 + 50.0 * th)),
@@ -676,11 +713,15 @@ fn animate(
         if let Some(mut m) = mats.get_mut(&glow.burner) {
             m.emissive = LinearRgba::new(1.0, 0.35, 0.1, 1.0) * (th * 1.5 + ab * 2.0) * 4.0;
         }
+        // dry thrust shows as little more than heat; the burner lights a long flame
         if let Some(mut m) = mats.get_mut(&glow.flame_outer) {
-            m.base_color = LinearRgba::new(4.0, if ab > 0.0 { 1.5 } else { 1.1 }, 0.3, 0.18 + th * 0.35 + ab * 0.3).into();
+            m.base_color = LinearRgba::new(4.0, if ab > 0.0 { 1.5 } else { 1.1 }, 0.3, 0.04 + th * 0.08 + ab * 0.5).into();
         }
         if let Some(mut m) = mats.get_mut(&glow.flame_core) {
-            m.base_color = LinearRgba::new(1.6, 2.4, 4.0, 0.35 + th * 0.4).into();
+            m.base_color = LinearRgba::new(1.6, 2.4, 4.0, 0.06 + th * 0.14 + ab * 0.55).into();
+        }
+        if let Some(mut m) = mats.get_mut(&glow.diamond) {
+            m.base_color = LinearRgba::new(6.0, 3.6, 2.4, ab * 0.8).into();
         }
     }
 }
@@ -696,7 +737,7 @@ mod tests {
         let mut world = World::new();
         world.insert_resource(Time::<()>::default());
         world.insert_resource(Assets::<StandardMaterial>::default());
-        let glow = || Glow { burner: Handle::default(), flame_outer: Handle::default(), flame_core: Handle::default(), shown: None };
+        let glow = Glow::default;
         let down = world.spawn((Anim { gear: 1.0, ail: 0.5, ..default() }, glow())).id();
         let up = world.spawn((Anim { gear: 0.0, ..default() }, glow())).id();
         let part = |world: &mut World, part: Part, of: Entity| world.spawn((part, PartOf(of), Transform::default(), Visibility::default())).id();
@@ -713,7 +754,7 @@ mod tests {
 
     #[test]
     fn glow_only_changes_when_the_throttle_does() {
-        let mut g = Glow { burner: Handle::default(), flame_outer: Handle::default(), flame_core: Handle::default(), shown: None };
+        let mut g = Glow::default();
         assert!(g.stale(0.5, 0.0), "first frame sets the materials");
         assert!(!g.stale(0.5, 0.0));
         assert!(g.stale(0.6, 0.0));
@@ -737,9 +778,11 @@ mod tests {
         let prop = spawn(&mut world, Look::Light);
         let jet = spawn(&mut world, Look::Hornet);
         let viper = spawn(&mut world, Look::Viper);
+        let rhino = spawn(&mut world, Look::SuperHornet);
         assert_eq!(world.get::<Model>(prop), Some(&Model(Look::Light)));
         assert_eq!(world.get::<Model>(jet), Some(&Model(Look::Hornet)));
         assert_eq!(world.get::<Model>(viper), Some(&Model(Look::Viper)));
+        assert_eq!(world.get::<Model>(rhino), Some(&Model(Look::SuperHornet)));
         let mut parts = world.query::<(&Part, &PartOf)>();
         let mut of = |world: &mut World, root: Entity, f: fn(&Part) -> bool| parts.iter(world).filter(|(p, o)| o.0 == root && f(p)).count();
         assert_eq!(of(&mut world, prop, |p| matches!(p, Part::Prop)), 1);
@@ -748,12 +791,17 @@ mod tests {
         assert_eq!(of(&mut world, prop, |p| matches!(p, Part::Rudder)), 1);
         assert_eq!(of(&mut world, jet, |p| matches!(p, Part::Prop)), 0);
         assert_eq!(of(&mut world, viper, |p| matches!(p, Part::Flame { .. })), 2, "one nozzle: outer flame and core");
+        assert_eq!(of(&mut world, rhino, |p| matches!(p, Part::Flame { .. })), 4, "two nozzles");
+        assert_eq!(of(&mut world, jet, |p| matches!(p, Part::Diamond { .. })), 2 * DIAMONDS as usize, "shock diamonds in both plumes");
+        assert_eq!(of(&mut world, rhino, |p| matches!(p, Part::Diamond { .. })), 2 * DIAMONDS as usize);
+        assert_eq!(of(&mut world, prop, |p| matches!(p, Part::Diamond { .. })), 0);
     }
 
     #[test]
     fn each_type_has_its_look() {
         assert_eq!(Look::of(&aircraft::F18), Look::Hornet);
         assert_eq!(Look::of(&aircraft::F16), Look::Viper);
+        assert_eq!(Look::of(&aircraft::F18F), Look::SuperHornet);
         assert_eq!(Look::of(&aircraft::C172), Look::Light);
         assert_eq!(Look::of(&aircraft::DA40), Look::Light);
     }

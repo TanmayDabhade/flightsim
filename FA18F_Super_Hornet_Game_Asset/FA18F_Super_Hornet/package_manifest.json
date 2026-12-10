@@ -1,0 +1,211 @@
+{
+  "asset": "F/A-18F Super Hornet game asset",
+  "variant": "Two-seat F/A-18F",
+  "files": [
+    {
+      "path": "README.md",
+      "bytes": 9105,
+      "sha256": "790e0bbd86ee6f1641e1dc0e7c57208655a2e2a6de51739aa4badc85cf7145f8"
+    },
+    {
+      "path": "FA18F_SuperHornet.blend",
+      "bytes": 3472734,
+      "sha256": "7e7b308f51742d586f21985d8707c78b7abd658f0ab79da3bd3900a326a1eb53"
+    },
+    {
+      "path": "FA18F_SuperHornet_LOD0.fbx",
+      "bytes": 7906572,
+      "sha256": "96b1ab15c78394f6b978d99275f18c0e08cb90e4b5630918de9da917ef4a908f"
+    },
+    {
+      "path": "FA18F_SuperHornet_LOD0.glb",
+      "bytes": 6200600,
+      "sha256": "de57cf21e8bfa7a954e97a8f7f716561281fcf76fd97f3a714537a96c76a6840"
+    },
+    {
+      "path": "FA18F_SuperHornet_LOD1.glb",
+      "bytes": 3805040,
+      "sha256": "6b76208e187c6743e35ce227d392a847ca99ac88a0094861acdbbe82bc78e518"
+    },
+    {
+      "path": "FA18F_SuperHornet_LOD2.glb",
+      "bytes": 2344084,
+      "sha256": "2908424136d09f82bdf8b8df3bb782060c06aa216b2922f6a84615d4b0714bbc"
+    },
+    {
+      "path": "FA18F_Collision.glb",
+      "bytes": 8148,
+      "sha256": "d24ca7d132903df1c1150e678229675c73bada411efbbed64f46885ecccda444"
+    },
+    {
+      "path": "asset_stats.json",
+      "bytes": 434,
+      "sha256": "89bbe9febed8231b83e6f207ebde5f0cd77088a42ba3129be0231249424bd552"
+    },
+    {
+      "path": "validation_report.json",
+      "bytes": 2803,
+      "sha256": "5b03ba0e821edc725ddf63b6e27e58b38777ade8c47cc629d29dd63e328e4392"
+    },
+    {
+      "path": "import_validation.json",
+      "bytes": 1032,
+      "sha256": "5e8e764dd73f069165b314a4191f093501c73511a3c0fb9e8e74220f18d007e9"
+    },
+    {
+      "path": "pose_validation.json",
+      "bytes": 4753,
+      "sha256": "ef10ab9b0f67ff196f915a46ade2dc8c9877fc6dbf3ae570af029f24dae7551f"
+    },
+    {
+      "path": "textures/AirframePlain_BaseColor.png",
+      "bytes": 191370,
+      "sha256": "e8128e25e8a3c465bf105278bc1a67b094fb8691519a46d0cff1558a9a06632d"
+    },
+    {
+      "path": "textures/AirframePlain_Normal.png",
+      "bytes": 35221,
+      "sha256": "714d3780c0fd7633ce50bd4d0d1b7cafa2bb95280ec260560786c7f912e6a788"
+    },
+    {
+      "path": "textures/AirframePlain_Roughness.png",
+      "bytes": 1493,
+      "sha256": "cbc1b69d786ce860bf9d85fa48aca74d13aa5a08261a7892ecce85c90479da8b"
+    },
+    {
+      "path": "textures/Fuselage_BaseColor.png",
+      "bytes": 222493,
+      "sha256": "227973fac4c64d7b6dd09c709315172cc0dd4af9a28415e980076c529f05f876"
+    },
+    {
+      "path": "textures/Fuselage_Normal.png",
+      "bytes": 35221,
+      "sha256": "714d3780c0fd7633ce50bd4d0d1b7cafa2bb95280ec260560786c7f912e6a788"
+    },
+    {
+      "path": "textures/Fuselage_Roughness.png",
+      "bytes": 1493,
+      "sha256": "cbc1b69d786ce860bf9d85fa48aca74d13aa5a08261a7892ecce85c90479da8b"
+    },
+    {
+      "path": "textures/Stores_BaseColor.png",
+      "bytes": 13782,
+      "sha256": "7ae519f8daa2ab1bd2d1afec12ba19136fc1e19087928ec2dbcd39138f0aafd8"
+    },
+    {
+      "path": "textures/Stores_Normal.png",
+      "bytes": 2336,
+      "sha256": "be3b63bb2c2d7951edf0477f788592ab822cdc5fbf9d7519e2474774407faa15"
+    },
+    {
+      "path": "textures/Stores_Roughness.png",
+      "bytes": 228,
+      "sha256": "cada49da5503111b22727b38f000e31dd0aa962eb4c7abafade09e9adbe59204"
+    },
+    {
+      "path": "textures/Tail_BaseColor.png",
+      "bytes": 32619,
+      "sha256": "82b3ee784e8d5576c75f773843a98c055d2db05f03a2b7e896cd6731b0720a42"
+    },
+    {
+      "path": "textures/Tail_Normal.png",
+      "bytes": 4633,
+      "sha256": "b064f91116a8627c4db8d8cf415a2376b17d6e3f903788e8fd93872cac43aa20"
+    },
+    {
+      "path": "textures/Tail_Roughness.png",
+      "bytes": 370,
+      "sha256": "7f2881d3488baf6fd2ba304aa04368d6dd4715b5b880d1ce32340822858096e5"
+    },
+    {
+      "path": "textures/Wings_BaseColor.png",
+      "bytes": 72530,
+      "sha256": "403eed19afefa609ad40cd6177093ce30cf05ef0a30a090b23d97cf6e5a4da31"
+    },
+    {
+      "path": "textures/Wings_Normal.png",
+      "bytes": 37049,
+      "sha256": "855a8ef88034f561ac1ab588963e7284dcc908b8d376d9674b1fc1051d49c0d5"
+    },
+    {
+      "path": "textures/Wings_Roughness.png",
+      "bytes": 1298,
+      "sha256": "f194360063b701669270e189b5b4715e6aa25715b9f7e9c7a462ac4fd9ad0b73"
+    },
+    {
+      "path": "source/build_super_hornet.py",
+      "bytes": 31387,
+      "sha256": "b6f43389ae217c65c850bb9e3ad0a2a0cb309a2df6d27642330329d9f6310528"
+    },
+    {
+      "path": "source/finish_asset.py",
+      "bytes": 12478,
+      "sha256": "20650f193491bad28655afe5c1bad7b319dc71f3082060bbe67b4527a6916e83"
+    },
+    {
+      "path": "source/make_textures.py",
+      "bytes": 6690,
+      "sha256": "281353481fca09666d3e886bcf08c134514a37b0f7d849e01c5057c80cf6d0fb"
+    },
+    {
+      "path": "source/validate_asset.py",
+      "bytes": 2690,
+      "sha256": "0c56de2fd2c47b799cdb11349c4b9487a28af0aafe9425144685a3d581d78309"
+    },
+    {
+      "path": "source/check_imports.py",
+      "bytes": 1870,
+      "sha256": "f38cc249c70bd4242ea9881bdc34f6413c67c70686557068f6188082bf151a48"
+    },
+    {
+      "path": "source/render_checks.py",
+      "bytes": 2761,
+      "sha256": "566cfa315cfefcd9048b3b26963b9b0ccc47ac1dcc42ee78e6b340d0117569cb"
+    },
+    {
+      "path": "source/package_asset.py",
+      "bytes": 2331,
+      "sha256": "60383e8492602e27b21cdb0b30d8a4d0d84a7c042fad8933dd038f13d0d571db"
+    },
+    {
+      "path": "previews/FA18F_Hero_Final.png",
+      "bytes": 2770516,
+      "sha256": "495d009d7435bed7abdce6bf84f9999e69e64a3120f47ca6cd7ae26a35c47933"
+    },
+    {
+      "path": "previews/FA18F_Rear_Final.png",
+      "bytes": 2303380,
+      "sha256": "beaf987345020054b3fe4c87db0a8911f37386bff5fd741ad1f12ae9ae3b1211"
+    },
+    {
+      "path": "previews/FA18F_Top.png",
+      "bytes": 2256617,
+      "sha256": "c235ca95ed9192e5db505cd5d07d67dca86519cf80a29e4dc845c5b6634ed45d"
+    },
+    {
+      "path": "previews/FA18F_Front.png",
+      "bytes": 919530,
+      "sha256": "bbe1cfaf2059a41ee6aa4387d522f3693880b677c71f31c19749044fb6d0b19f"
+    },
+    {
+      "path": "previews/FA18F_Side.png",
+      "bytes": 978759,
+      "sha256": "481b9350bcf3ebb79ac21e8a811f94dbbfc498092c3d0fe1e9dfca6904331681"
+    },
+    {
+      "path": "previews/FA18F_Gear_Up.png",
+      "bytes": 1004050,
+      "sha256": "df3b7901ffa978849488346460f8c9765c3e638be9ece61cfcd023b527b7237b"
+    },
+    {
+      "path": "previews/FA18F_Wings_Folded.png",
+      "bytes": 2137996,
+      "sha256": "b4b3d37d2d18af3fa69f74c4590765858c14be568c5e02b70433bee683752c2f"
+    },
+    {
+      "path": "previews/FA18F_Cockpit_Open.png",
+      "bytes": 2374642,
+      "sha256": "1eae9df7939cf396cf7d0d71f5a348213f5daa28f12decb06960a6b229c19d62"
+    }
+  ]
+}

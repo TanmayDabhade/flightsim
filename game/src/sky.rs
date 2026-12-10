@@ -4,7 +4,7 @@
 
 use bevy::light::atmosphere::ScatteringMedium;
 use bevy::light::light_consts::lux;
-use bevy::light::{Atmosphere, CascadeShadowConfigBuilder};
+use bevy::light::{Atmosphere, CascadeShadowConfigBuilder, DirectionalLightShadowMap};
 use bevy::math::DVec3;
 use bevy::prelude::*;
 
@@ -26,6 +26,8 @@ impl Plugin for SkyPlugin {
         let (az, el) = (SUN_AZ.to_radians(), SUN_EL.to_radians());
         let dir = e * (az.sin() * el.cos()) + n * (az.cos() * el.cos()) + u * el.sin();
         app.insert_resource(ClearColor(Color::BLACK))
+            // sharp enough that the jet's shadow meets its wheels: ~1.5 cm texels in the nearest cascade
+            .insert_resource(DirectionalLightShadowMap { size: 4096 })
             .insert_resource(GlobalAmbientLight::NONE)
             .insert_resource(Sun(dir.normalize()))
             .add_systems(Startup, spawn)
@@ -37,9 +39,10 @@ fn spawn(mut commands: Commands, mut media: ResMut<Assets<ScatteringMedium>>) {
     commands.spawn((
         DirectionalLight { illuminance: lux::RAW_SUNLIGHT, shadow_maps_enabled: true, ..default() },
         CascadeShadowConfigBuilder {
-            num_cascades: 2,
+            num_cascades: 3,
             minimum_distance: 0.3,
-            first_cascade_far_bound: 60.0,
+            // the chase camera sits 22 m back: the whole jet and its shadow fit in the first cascade
+            first_cascade_far_bound: 45.0,
             maximum_distance: 800.0, // only the jet casts shadows; terrain is lit by its normals
             overlap_proportion: 0.2,
         }

@@ -47,6 +47,7 @@ fn lerp_anim(a: &Anim, b: &Anim, t: f32) -> Anim {
         hook: lerp(a.hook, b.hook, t),
         thrust: lerp(a.thrust, b.thrust, t),
         burner: lerp(a.burner, b.burner, t),
+        vapor: lerp(a.vapor, b.vapor, t),
     }
 }
 

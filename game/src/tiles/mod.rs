@@ -85,8 +85,12 @@ struct Ready {
 enum Slot {
     Loading(Task<Result<Loaded, String>>),
     Ready(Ready),
-    Failed,
+    /// Couldn't be read (say, tilegen was writing it), at this time: tried again after `RETRY`.
+    Failed(std::time::Instant),
 }
+
+/// How long a tile that failed to load waits before it is tried again.
+const RETRY: std::time::Duration = std::time::Duration::from_secs(3);
 
 struct Entry {
     slot: Slot,
@@ -253,7 +257,7 @@ fn finish_loads(
             Ok(l) => l,
             Err(e) => {
                 warn!("tile {}: {e}", k.path());
-                cache.entries.get_mut(&k).unwrap().slot = Slot::Failed;
+                cache.entries.get_mut(&k).unwrap().slot = Slot::Failed(std::time::Instant::now());
                 continue;
             }
         };
@@ -415,8 +419,12 @@ fn select_tiles(
         if in_flight >= MAX_IN_FLIGHT {
             break;
         }
-        if cache.entries.contains_key(&k) {
-            continue;
+        match cache.entries.get(&k) {
+            Some(Entry { slot: Slot::Failed(at), .. }) if at.elapsed() >= RETRY => {
+                cache.entries.remove(&k);
+            }
+            Some(_) => continue,
+            None => {}
         }
         let own = source.manifest.has_dem(k);
         let inherited = if own {

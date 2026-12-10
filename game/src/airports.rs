@@ -25,7 +25,7 @@ const APRON_H: f64 = 0.20;
 const TAXIWAY_H: f64 = 0.25;
 const RUNWAY_H: f64 = 0.30;
 const PAINT_UP: f64 = 0.05;
-/// What the wheels roll on, wherever there's pavement.
+/// The runway surface, above the airport elevation. Each kind of pavement has its own height (`Pave::height`).
 pub const PAVE_H: f64 = RUNWAY_H;
 /// Terrain within `PAD` of pavement or buildings is exactly at field elevation; beyond that it blends back to
 /// the real heights over `CUT_BLEND` where the field is cut into higher ground, and over the shorter
@@ -114,6 +114,17 @@ pub enum Pave {
     Apron,
     Taxiway,
     Runway,
+}
+
+impl Pave {
+    /// How far above the airport elevation this pavement is drawn: what the wheels roll on.
+    pub fn height(self) -> f64 {
+        match self {
+            Pave::Apron => APRON_H,
+            Pave::Taxiway => TAXIWAY_H,
+            Pave::Runway => RUNWAY_H,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

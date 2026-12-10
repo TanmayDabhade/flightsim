@@ -3,12 +3,14 @@
 
 mod aircraft;
 mod airports;
+mod authored;
 mod boot;
 mod camera;
 mod canvas;
 mod craft;
 mod efb;
 mod flight;
+mod fx;
 mod game;
 mod geo;
 mod geom;
@@ -23,6 +25,7 @@ mod plan;
 mod sim;
 mod sky;
 mod sound;
+mod super_hornet;
 mod taxi;
 mod terrain;
 mod tiles;
@@ -75,7 +78,8 @@ fn main() {
             airports::AirportsPlugin,
             taxi::TaxiPlugin,
             jet::JetPlugin,
-            viper::ViperPlugin,
+            authored::AuthoredPlugin,
+            fx::FxPlugin,
             hud::HudPlugin,
             menu::MenuPlugin,
             efb::EfbPlugin,

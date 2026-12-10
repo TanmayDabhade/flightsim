@@ -1,5 +1,7 @@
-//! Chase camera, ported from game.js: a fixed following distance behind the eased flight path with a level
-//! horizon. Drag with the left mouse button to orbit freely, scroll to zoom, C to snap back behind the jet.
+//! Chase camera, ported from game.js: a fixed following distance behind the eased flight path. It leans a little
+//! into the bank, sinks below the jet as it pulls g, widens its view with speed and shakes with the runway, a
+//! touchdown and buffet. Drag with the left mouse button to orbit freely, scroll to zoom, C to snap back behind
+//! the jet.
 
 use bevy::anti_alias::smaa::Smaa;
 use bevy::camera::{Exposure, RenderTarget};
@@ -14,6 +16,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureFormat};
 use bevy::window::PrimaryWindow;
 
+use crate::aircraft::KT;
 use crate::craft::{Player, Pose};
 use crate::geo;
 use crate::origin::{Focus, Frame, RenderOrigin};
@@ -22,7 +25,17 @@ use crate::tiles::TileCache;
 use crate::ui::PointerOverUi;
 
 const FOV_DEG: f32 = 60.0;
+/// The view widens by up to this much with speed, from `FOV_FROM_KT` to `FOV_FULL_KT`.
+const FOV_WIDEN_DEG: f32 = 12.0;
+const FOV_FROM_KT: f64 = 200.0;
+const FOV_FULL_KT: f64 = 650.0;
 const CHASE_DIST: f64 = 22.0;
+/// The camera drops this far (m) below its place per g pulled beyond 1, up to `SINK_MAX`.
+const SINK_PER_G: f64 = 0.45;
+const SINK_MAX: f64 = 2.6;
+/// The camera rolls this fraction of the bank, up to `LEAN_MAX` radians.
+const LEAN: f64 = 0.22;
+const LEAN_MAX: f64 = 0.35;
 /// The 3-D view renders into an offscreen image at this fraction of the window's physical pixels (a Retina
 /// window is 4x the pixels of its logical size), then is stretched to the window. The fraction adapts to the
 /// frame rate between the two limits, like the JS version's pixel-ratio governor.
@@ -69,6 +82,14 @@ struct Chase {
     last: DVec3,
     /// When the left button last went down, for double-click.
     clicked: f64,
+    /// Eased: the view's width (degrees), the drop under g (m), the lean (rad), and a touchdown's jolt (0..1).
+    fov: f32,
+    sink: f64,
+    lean: f64,
+    jolt: f64,
+    /// Airborne last frame, and the sink rate then (m/s), to feel a touchdown.
+    was_air: bool,
+    last_vs: f64,
 }
 
 pub struct CameraPlugin;
@@ -78,7 +99,24 @@ impl Plugin for CameraPlugin {
         let pos = app.world().resource::<Focus>().0;
         app.insert_resource(CameraView { ecef: pos, target: pos, up: DVec3::Z, fov_y: FOV_DEG.to_radians(), height_px: 900.0 })
             .init_resource::<Spectate>()
-            .insert_resource(Chase { heading: 0.0, climb: 0.0, init: true, free: false, yaw: 0.0, pitch: 0.2, dist: CHASE_DIST, off: DVec3::ZERO, last: pos, clicked: -1.0 })
+            .insert_resource(Chase {
+                heading: 0.0,
+                climb: 0.0,
+                init: true,
+                free: false,
+                yaw: 0.0,
+                pitch: 0.2,
+                dist: CHASE_DIST,
+                off: DVec3::ZERO,
+                last: pos,
+                clicked: -1.0,
+                fov: FOV_DEG,
+                sink: 0.0,
+                lean: 0.0,
+                jolt: 0.0,
+                was_air: false,
+                last_vs: 0.0,
+            })
             .add_systems(Startup, spawn_camera)
             .add_systems(Update, mouse.in_set(Frame::Input))
             .add_systems(Update, follow.in_set(Frame::Follow).after(crate::sim::follow))
@@ -219,25 +257,71 @@ fn follow(
         chase.climb += (climb - chase.climb) * (1.0 - (-dt * 1.8).exp());
     }
 
+    // what the flying feels like from out here: our own aircraft's, not someone we watch
+    let ours = watched.is_none() && !crashed;
+    let fs = &sim.fs;
+    let ease = |k: f64| 1.0 - (-dt * k).exp();
+    let kt = if ours { fs.speed * KT } else { sp * KT };
+    chase.fov += (FOV_DEG + FOV_WIDEN_DEG * fov_widen(kt) - chase.fov) * ease(1.5) as f32;
+    let (sink, lean) = if ours && !fs.on_ground { (((fs.gload - 1.0) * SINK_PER_G).clamp(-0.8, SINK_MAX), (fs.roll * LEAN).clamp(-LEAN_MAX, LEAN_MAX)) } else { (0.0, 0.0) };
+    chase.sink += (sink - chase.sink) * ease(3.0);
+    chase.lean += (lean - chase.lean) * ease(2.5);
+    if ours && chase.was_air && fs.on_ground {
+        chase.jolt = (-chase.last_vs / 3.0).clamp(0.25, 1.0);
+    }
+    chase.was_air = ours && !fs.on_ground;
+    chase.last_vs = fs.vs;
+    chase.jolt *= 1.0 - ease(5.0);
+
     let off = if chase.free {
         let (a, p) = (chase.heading + chase.yaw, chase.pitch);
         let tgt = DVec3::new(a.sin() * p.cos(), p.sin(), a.cos() * p.cos()) * chase.dist;
-        chase.off = chase.off.lerp(tgt, 1.0 - (-dt * 14.0).exp());
+        chase.off = chase.off.lerp(tgt, ease(14.0));
         chase.off
     } else {
         let (a, c) = (chase.heading, chase.climb);
-        chase.off = DVec3::new(a.sin() * c.cos(), -c.sin(), a.cos() * c.cos()) * chase.dist + DVec3::new(0.0, 4.2, 0.0);
+        chase.off = DVec3::new(a.sin() * c.cos(), -c.sin(), a.cos() * c.cos()) * chase.dist + DVec3::new(0.0, 4.2 - chase.sink, 0.0);
         chase.off
     };
-    let mut cam = pose.pos + to_ecef * off;
+    let shake = if ours { shake_amp(fs.on_ground, kt, fs.alpha.to_degrees(), fs.throttle, chase.jolt) * shake_dir(time.elapsed_secs_f64()) } else { DVec3::ZERO };
+    let mut cam = pose.pos + to_ecef * (off + shake * 0.3);
     let cg = geo::from_ecef(cam);
     let floor = cache.ground_height(cg.lat, cg.lon).unwrap_or(0.0).max(0.0) + 1.8;
     if cg.h < floor {
         cam = geo::to_ecef(cg.lat, cg.lon, floor);
     }
     view.ecef = cam;
-    view.target = pose.pos + to_ecef * DVec3::new(0.0, 1.2, 0.0);
-    view.up = to_ecef * DVec3::Y;
+    view.target = pose.pos + to_ecef * (DVec3::new(0.0, 1.2, 0.0) + shake);
+    // lean into the bank: tip the up vector toward the side the jet rolls to (free orbit stays level)
+    let up = to_ecef * DVec3::Y;
+    let fwd = (view.target - cam).normalize_or(to_ecef * DVec3::NEG_Z);
+    let lean = if chase.free { 0.0 } else { chase.lean };
+    view.up = (up * lean.cos() + fwd.cross(up).normalize_or(DVec3::ZERO) * lean.sin()).normalize_or(up);
+    view.fov_y = chase.fov.to_radians();
+}
+
+/// How much wider the view is with speed, 0..1, easing in and out.
+fn fov_widen(kt: f64) -> f32 {
+    let x = ((kt - FOV_FROM_KT) / (FOV_FULL_KT - FOV_FROM_KT)).clamp(0.0, 1.0);
+    (x * x * (3.0 - 2.0 * x)) as f32
+}
+
+/// How hard the view shakes, m: the runway rumbling under the wheels, a touchdown's jolt, buffet at high speed
+/// and at high angle of attack, and the afterburner's rumble.
+fn shake_amp(on_ground: bool, kt: f64, alpha_deg: f64, throttle: f64, jolt: f64) -> f64 {
+    // the runway is a faint rumble, felt more than seen; the afterburner's only in the air
+    let roll = if on_ground { 0.003 * (kt / 20.0).clamp(0.0, 1.0) + 0.009 * (kt / 150.0).clamp(0.0, 1.0) } else { 0.0 };
+    let high_q = 0.05 * ((kt - 480.0) / 250.0).clamp(0.0, 1.0);
+    let buffet = if on_ground { 0.0 } else { 0.08 * ((alpha_deg - 15.0) / 10.0).clamp(0.0, 1.0) };
+    let burner = if on_ground { 0.0 } else { 0.004 * ((throttle - 0.9) / 0.1).clamp(0.0, 1.0) };
+    roll + high_q + buffet + burner + 0.35 * jolt
+}
+
+/// A wandering unit-ish direction: a few incommensurate sines per axis, so it never visibly repeats. Slow enough
+/// (8-18 Hz) to read as bumps, not as frame-to-frame jitter.
+fn shake_dir(t: f64) -> DVec3 {
+    let n = |a: f64, b: f64, p: f64| ((t * a + p).sin() + 0.5 * (t * b + 2.0 * p).sin()) / 1.5;
+    DVec3::new(n(9.0, 15.3, 0.3), n(11.7, 17.9, 1.1), n(8.3, 13.1, 2.3))
 }
 
 /// Size the offscreen view to the window times the current scale; nudge the scale down when frames are slow
@@ -280,9 +364,37 @@ fn adapt_resolution(
     view.height_px = rs.size.y as f32;
 }
 
-fn place(origin: Res<RenderOrigin>, view: Res<CameraView>, mut cams: Query<&mut Transform, With<Camera3d>>) {
-    for mut t in &mut cams {
+fn place(origin: Res<RenderOrigin>, view: Res<CameraView>, mut cams: Query<(&mut Transform, &mut Projection), With<Camera3d>>) {
+    for (mut t, mut proj) in &mut cams {
         t.translation = origin.local(view.ecef);
         t.look_at(origin.local(view.target), origin.local_dir(view.up));
+        if let Projection::Perspective(p) = &mut *proj
+            && (p.fov - view.fov_y).abs() > 1e-4
+        {
+            p.fov = view.fov_y;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_view_widens_with_speed() {
+        assert_eq!(fov_widen(150.0), 0.0);
+        assert_eq!(fov_widen(FOV_FULL_KT + 50.0), 1.0);
+        assert!(fov_widen(300.0) > 0.0 && fov_widen(300.0) < fov_widen(500.0));
+    }
+
+    #[test]
+    fn shake_comes_from_the_runway_buffet_and_touchdowns() {
+        assert_eq!(shake_amp(false, 300.0, 5.0, 0.8, 0.0), 0.0, "smooth cruise");
+        assert_eq!(shake_amp(true, 0.0, 0.0, 0.0, 0.0), 0.0, "parked");
+        assert!(shake_amp(true, 150.0, 0.0, 0.8, 0.0) > shake_amp(true, 30.0, 0.0, 0.8, 0.0), "the runway rumbles harder faster");
+        assert!(shake_amp(true, 160.0, 0.0, 1.0, 0.0) < 0.015, "but only faintly, even on a burner take-off");
+        assert!(shake_amp(false, 300.0, 22.0, 0.8, 0.0) > 0.04, "high-alpha buffet");
+        assert!(shake_amp(true, 130.0, 0.0, 0.0, 1.0) > 0.3, "a firm touchdown");
+        assert!(shake_dir(1.234).length() < 2.0);
     }
 }

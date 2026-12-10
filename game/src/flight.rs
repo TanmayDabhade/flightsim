@@ -15,6 +15,8 @@ pub const G: f64 = 9.81;
 pub const RHO0: f64 = 1.225;
 /// Jets in a bank pull on their own for up to this load factor.
 const N_TURN_MAX: f64 = 2.5;
+/// Height (m) that counts as well clear of the ground.
+const FAR: f64 = 1.0e4;
 /// The jets' manoeuvre flaps only schedule with alpha below this speed (m/s).
 const AUTO_FLAP_SPEED: f64 = 250.0 / KT;
 
@@ -60,6 +62,8 @@ pub struct State {
     pub yaw: f64,
     pub roll: f64,
     pub on_ground: bool,
+    /// Height of the wheels above the surface below, m (the simulation sets it; ground effect reads it).
+    pub agl: f64,
     /// The last step's total acceleration (turn compensation and the light aircraft's path following read it).
     acc: DVec3,
 }
@@ -96,6 +100,7 @@ impl State {
             yaw: 0.0,
             roll: 0.0,
             on_ground: false,
+            agl: FAR,
             acc: DVec3::ZERO,
         }
     }
@@ -191,12 +196,28 @@ fn wave_drag(ac: &Aircraft, mach: f64) -> f64 {
     }
 }
 
+/// Ground effect at the current height: (lift factor, induced-drag factor). Within about a wingspan of the
+/// ground the wingtip vortices are squashed: induced drag falls (McCormick's φ = x / (1 + x), x = (16 h / b)²,
+/// h the wing's height) and lift rises a little. The wing sits about the origin's height above the wheels.
+pub fn ground_effect(s: &State) -> (f64, f64) {
+    let ac = s.ac;
+    let span = (ac.drag.aspect * ac.wing.area).sqrt();
+    let h = s.agl.max(0.0) + ac.gear_h;
+    if h > 2.0 * span {
+        return (1.0, 1.0);
+    }
+    let x = (16.0 * h / span).powi(2);
+    let phi = x / (1.0 + x);
+    (1.0 + 0.1 * (1.0 - phi), phi)
+}
+
 /// Drag coefficient at lift coefficient `cl` in the current configuration and Mach number.
 fn drag_coeff(s: &State, cl: f64, mach: f64) -> f64 {
     let d = &s.ac.drag;
     let (_, _, flap_cd) = flap_coeffs(s);
     let gear = if s.ac.retractable() { d.gear * s.gear_pos } else { 0.0 };
-    d.cd0 + gear + d.hook * s.hook_pos + flap_cd + cl * cl / (std::f64::consts::PI * d.oswald * d.aspect) + wave_drag(s.ac, mach)
+    let induced = cl * cl / (std::f64::consts::PI * d.oswald * d.aspect) * ground_effect(s).1;
+    d.cd0 + gear + d.hook * s.hook_pos + flap_cd + induced + wave_drag(s.ac, mach)
 }
 
 /* ---------- engine ---------- */
@@ -346,7 +367,7 @@ pub fn step_air(s: &mut State, dt: f64) {
     let alpha = (-vu).atan2(vf);
     let beta = vr.atan2(vf.max(1.0));
     let (flap_cl, flap_clmax, _) = flap_coeffs(s);
-    let cl = lift_coeff(ac, alpha, flap_cl, flap_clmax);
+    let cl = lift_coeff(ac, alpha, flap_cl, flap_clmax) * ground_effect(s).0;
     let mut lift = qs * cl / m;
     if ac.class == Class::Jet {
         // the fly-by-wire never lets the wing pull past the g limits
@@ -478,29 +499,40 @@ pub fn to_ground(s: &mut State) {
     s.on_ground = true;
 }
 
+/// Below this fraction of the rotate speed the tail can't lift or hold the nose off the runway.
+const NOSE_AUTHORITY: f64 = 0.7;
+/// How fast full back stick raises the nose on the runway (rad/s), and how fast it settles on its own.
+const ROTATE_RATE: f64 = 0.16;
+const DEROTATE_RATE: f64 = 0.05;
+const NOSE_DROP_RATE: f64 = 0.25;
+
 /// One ground step: thrust against drag, rolling friction, tyre scrub (strongest at taxi speed) and brakes; nosewheel steering from rudder
-/// (and half the roll input); rotation with back stick near rotate speed. Sets `v` to the rolling velocity and
-/// returns the lift acceleration, so the caller can decide on lift-off.
+/// (and half the roll input); rotation. Once the tail has the authority, back stick raises the nose and it stays
+/// where it is put while the aeroplane accelerates (forward stick lowers it; decelerating, it settles). Sets `v`
+/// to the rolling velocity and returns the lift acceleration: the aeroplane flies when that carries its weight.
 pub fn step_ground(s: &mut State, dt: f64, paved: bool, brake: bool) -> f64 {
     let ac = s.ac;
     let gr = &ac.ground;
+    s.agl = 0.0;
     let v = s.speed;
     let m = s.mass();
     let qs = 0.5 * density(s.alt) * v * v * ac.wing.area;
     let (flap_cl, flap_clmax, _) = flap_coeffs(s);
-    let cl = lift_coeff(ac, s.pitch, flap_cl, flap_clmax);
+    let cl = lift_coeff(ac, s.pitch, flap_cl, flap_clmax) * ground_effect(s).0;
     let lift = qs * cl / m;
     let drag = qs * drag_coeff(s, cl, v / sound_speed(s.alt)) / m;
     let mu = if paved { gr.mu_paved } else { gr.mu_rough };
     let rolling = mu * (G - lift).max(0.0) + gr.scrub * v / (1.0 + (v / 10.0).powi(2));
     let push = thrust(s, v) / m;
-    s.speed = (v + (push - drag - rolling - if brake { gr.brake } else { 0.0 }) * dt).max(0.0);
+    let accel = push - drag - rolling - if brake { gr.brake } else { 0.0 };
+    s.speed = (v + accel * dt).max(0.0);
     let steer = (s.rud + s.ail * 0.5).clamp(-1.0, 1.0);
     s.yaw -= steer * gr.steer * (v / 4.0).min(1.0) / (1.0 + v / 22.0) * dt;
-    if v > rotate_speed(s) * 0.85 && s.elev > 0.0 {
-        s.pitch = (s.pitch + 0.32 * s.elev * dt).min(gr.max_pitch);
+    if v > rotate_speed(s) * NOSE_AUTHORITY {
+        let settle = if s.elev.abs() < 0.05 && accel < 0.0 { DEROTATE_RATE } else { 0.0 };
+        s.pitch = (s.pitch + (ROTATE_RATE * s.elev - settle) * dt).clamp(0.0, gr.max_pitch);
     } else {
-        s.pitch = (s.pitch - 0.25 * dt).max(0.0);
+        s.pitch = (s.pitch - NOSE_DROP_RATE * dt).max(0.0);
     }
     s.roll = 0.0;
     s.vs = 0.0;
@@ -514,7 +546,7 @@ pub fn step_ground(s: &mut State, dt: f64, paved: bool, brake: bool) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aircraft::{ALL, C172, DA40, F16, F18};
+    use crate::aircraft::{ALL, C172, DA40, F16, F18, F18F};
 
     const FPM: f64 = 196.85;
 
@@ -562,9 +594,10 @@ mod tests {
     #[test]
     fn performance_matches_the_real_aircraft() {
         // (aircraft, clean stall kt, landing stall kt, rotate kt, top speed kt, climb ft/min, roll deg/s)
-        let bands: [(&'static Aircraft, (f64, f64), Option<(f64, f64)>, (f64, f64), (f64, f64), (f64, f64), (f64, f64)); 4] = [
+        let bands: [(&'static Aircraft, (f64, f64), Option<(f64, f64)>, (f64, f64), (f64, f64), (f64, f64), (f64, f64)); 5] = [
             (&F16, (125.0, 150.0), None, (135.0, 160.0), (750.0, 800.0), (40_000.0, 70_000.0), (240.0, 300.0)),
-            (&F18, (120.0, 145.0), Some((105.0, 125.0)), (135.0, 155.0), (700.0, 750.0), (35_000.0, 60_000.0), (180.0, 240.0)),
+            (&F18, (120.0, 145.0), Some((105.0, 125.0)), (128.0, 150.0), (700.0, 750.0), (35_000.0, 60_000.0), (180.0, 240.0)),
+            (&F18F, (125.0, 150.0), Some((110.0, 130.0)), (132.0, 155.0), (650.0, 730.0), (30_000.0, 55_000.0), (150.0, 220.0)),
             (&C172, (48.0, 56.0), Some((42.0, 50.0)), (50.0, 60.0), (120.0, 130.0), (650.0, 800.0), (50.0, 80.0)),
             (&DA40, (52.0, 60.0), Some((46.0, 54.0)), (55.0, 64.0), (145.0, 155.0), (950.0, 1150.0), (60.0, 90.0)),
         ];
@@ -805,5 +838,117 @@ mod tests {
             let thr = throttle_for(&s, v, -3f64.to_radians());
             assert!(thr > 0.0 && thr < 1.0, "{}: {thr}", ac.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod takeoff {
+    use super::*;
+    use crate::aircraft::{F16, F18, F18F};
+
+    struct Flight {
+        /// Lift-off speed (kt) and time, if it flew.
+        lof: Option<(f64, f64)>,
+        /// Times it sank back onto the runway after lift-off.
+        retouch: usize,
+        alt: f64,
+    }
+
+    /// The take-off as sim.rs runs it: military power in the take-off configuration, back stick for `hold`
+    /// seconds once past `pull_kt`, then hands off; it flies when the wing carries the weight, and goes back
+    /// on its wheels if it sinks to the runway.
+    fn takeoff(ac: &'static Aircraft, pull_kt: f64, hold: f64, secs: f64) -> Flight {
+        let mut s = State { throttle: 0.9, ..State::new(ac) };
+        (s.gear, s.gear_pos) = (true, 1.0);
+        snap_flaps(&mut s, ac.flaps.takeoff);
+        to_ground(&mut s);
+        let dt = 1.0 / 60.0;
+        let (mut t, mut pulled, mut f) = (0.0, None::<f64>, Flight { lof: None, retouch: 0, alt: 0.0 });
+        while t < secs {
+            if pulled.is_none() && s.speed * KT >= pull_kt {
+                pulled = Some(t);
+            }
+            let stick = if pulled.is_some_and(|t0| t - t0 < hold) { 1.0 } else { 0.0 };
+            step_systems(&mut s, &Input { pitch: stick, ..Default::default() }, dt);
+            if s.on_ground {
+                if step_ground(&mut s, dt, true, false) > G * 1.02 {
+                    f.lof.get_or_insert((s.speed * KT, t));
+                    to_air(&mut s);
+                }
+            } else {
+                (s.alt, s.agl) = (f.alt, f.alt);
+                step_air(&mut s, dt);
+                f.alt += s.v.y * dt;
+                if f.alt < 0.0 {
+                    f.alt = 0.0;
+                    to_ground(&mut s);
+                    f.retouch += 1;
+                }
+            }
+            t += dt;
+        }
+        f
+    }
+
+    #[test]
+    fn a_short_pull_rotates_and_the_jet_flies_off_hands_off() {
+        for ac in [&F18, &F18F, &F16] {
+            for pull in [140.0, 160.0, 180.0] {
+                let f = takeoff(ac, pull, 0.5, 40.0);
+                assert!(f.lof.is_some(), "{} pulled at {pull} kt never left the runway", ac.id);
+                assert_eq!(f.retouch, 0, "{} sank back onto the runway", ac.id);
+                assert!(f.alt > 50.0, "{} pulled at {pull} kt is only {:.0} m up", ac.id, f.alt);
+            }
+        }
+    }
+
+    #[test]
+    fn half_flaps_lift_a_hornet_off_near_140_kt() {
+        for ac in [&F18, &F18F] {
+            assert_eq!(ac.flaps.settings[ac.flaps.takeoff].name, "HALF");
+            let (kt, _) = takeoff(ac, 135.0, 2.0, 30.0).lof.expect("it flies");
+            assert!(kt < 155.0, "{}: lifted off at {kt:.0} kt", ac.id);
+        }
+    }
+
+    #[test]
+    fn the_nose_stays_up_without_the_stick_and_settles_after_landing() {
+        let mut s = State { throttle: 0.9, ..with_flaps_down(&F18F) };
+        s.speed = 120.0 / KT;
+        s.pitch = 0.1;
+        step_systems(&mut s, &Input::default(), 0.1);
+        step_ground(&mut s, 0.1, true, false);
+        assert!((s.pitch - 0.1).abs() < 1e-9, "accelerating, hands off: the nose holds");
+        s.throttle = 0.0;
+        for _ in 0..30 {
+            step_ground(&mut s, 0.1, true, true);
+        }
+        assert!(s.pitch < 0.1, "braking with the stick neutral, it comes down");
+        s.speed = 30.0;
+        s.pitch = 0.1;
+        step_ground(&mut s, 0.5, true, false);
+        assert!(s.pitch < 0.1, "too slow for the tail to hold it");
+    }
+
+    fn with_flaps_down(ac: &'static Aircraft) -> State {
+        let mut s = State::new(ac);
+        (s.gear, s.gear_pos) = (true, 1.0);
+        snap_flaps(&mut s, ac.flaps.takeoff);
+        to_ground(&mut s);
+        s
+    }
+
+    #[test]
+    fn ground_effect_helps_only_near_the_ground() {
+        let mut s = State::new(&F18F);
+        s.agl = 0.0;
+        let (lift, induced) = ground_effect(&s);
+        assert!(lift > 1.0 && induced < 0.9, "{lift} {induced}");
+        s.agl = 5.0;
+        let (lift5, induced5) = ground_effect(&s);
+        assert!(lift5 < lift && induced5 > induced, "fades with height");
+        s.agl = 100.0;
+        assert_eq!(ground_effect(&s), (1.0, 1.0));
+        assert_eq!(ground_effect(&State::new(&F18F)), (1.0, 1.0), "a new state is well clear of the ground");
     }
 }

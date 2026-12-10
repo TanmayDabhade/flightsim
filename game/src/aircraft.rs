@@ -225,7 +225,8 @@ pub static F18: Aircraft = Aircraft {
     engine: Engine::Jet { mil: 98.0e3, ab: Some(158.0e3), tsfc_mil: 0.0826, tsfc_ab: 0.1886 },
     flaps: Flaps {
         settings: &[Flap { name: "AUTO", deg: 0.0, vfe_kt: CLEAN }, Flap { name: "HALF", deg: 30.0, vfe_kt: 250.0 }, Flap { name: "FULL", deg: 45.0, vfe_kt: 250.0 }],
-        cl_per_deg: 0.01,
+        // trailing-edge flaps plus the drooped ailerons: half flaps lift a Hornet off at about 140 kt
+        cl_per_deg: 0.0145,
         clmax_per_deg: 0.011,
         cd_per_deg: 0.0007,
         auto: true,
@@ -240,6 +241,40 @@ pub static F18: Aircraft = Aircraft {
     touchdown: Touchdown { fpm: 900.0, bank_deg: 12.0, nose_deg: 4.0 },
     approach_kt: 135.0,
     gear_h: 1.6,
+};
+
+/// F/A-18F Super Hornet: the larger two-seat Hornet. Two F414-GE-400s, a bigger wing and more fuel, carrier gear
+/// and hook. Heavier and slower to roll than the C, with more thrust and range.
+pub static F18F: Aircraft = Aircraft {
+    id: "fa18f",
+    name: "F/A-18F Super Hornet",
+    short: "F/A-18F",
+    radio: "Rhino",
+    blurb: "Two-seat carrier strike fighter · Mach 1.8 · 7.5 g · hook",
+    class: Class::Jet,
+    mass: Mass { empty: 14552.0, payload: 900.0, fuel: 6350.0 },
+    wing: Wing { area: 46.45, cl_alpha: 4.0, cl0: 0.05, cl_max: 1.45, post_stall: 2.4 },
+    drag: Drag { cd0: 0.021, oswald: 0.8, aspect: 4.0, gear: 0.012, hook: 0.0005, wave_peak: 0.038, wave_tail: 0.027, side: 0.6 },
+    engine: Engine::Jet { mil: 124.6e3, ab: Some(195.8e3), tsfc_mil: 0.0857, tsfc_ab: 0.1886 },
+    flaps: Flaps {
+        settings: &[Flap { name: "AUTO", deg: 0.0, vfe_kt: CLEAN }, Flap { name: "HALF", deg: 30.0, vfe_kt: 250.0 }, Flap { name: "FULL", deg: 40.0, vfe_kt: 250.0 }],
+        // trailing-edge flaps plus the drooped ailerons: half flaps lift a Hornet off at about 140 kt
+        cl_per_deg: 0.0145,
+        clmax_per_deg: 0.011,
+        cd_per_deg: 0.0007,
+        auto: true,
+        gear_deg: 0.0,
+        takeoff: 1,
+    },
+    gear: Gear::Retractable { cycle_s: 2.5, vle_kt: 250.0 },
+    hook: true,
+    limits: Limits { g_max: 7.5, g_min: -3.0, alpha_max: 25.0 * DEG, vne_kt: 750.0 },
+    handling: Handling { roll_rate: 3.3, pitch_rate: 0.9, yaw_rate: 0.4, ref_speed: 85.0, stability: 0.0, trim_kt: 0.0 },
+    ground: GroundHandling { mu_paved: 0.02, mu_rough: 0.1, scrub: 0.03, brake: 5.0, steer: 0.65, max_pitch: 12.0 * DEG },
+    touchdown: Touchdown { fpm: 900.0, bank_deg: 12.0, nose_deg: 4.0 },
+    approach_kt: 140.0,
+    // the authored model's origin (super_hornet.rs)
+    gear_h: 2.0,
 };
 
 /// Cessna 172S Skyhawk: 180 hp Lycoming IO-360, high wing, 0 / 10 / 20 / 30° flaps, fixed gear.
@@ -310,7 +345,7 @@ pub static DA40: Aircraft = Aircraft {
 };
 
 /// Menu order.
-pub static ALL: [&Aircraft; 4] = [&F18, &F16, &C172, &DA40];
+pub static ALL: [&Aircraft; 5] = [&F18, &F18F, &F16, &C172, &DA40];
 
 /// The aircraft saved under `id`, or the Hornet.
 pub fn by_id(id: &str) -> &'static Aircraft {
