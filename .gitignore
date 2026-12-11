@@ -9,3 +9,8 @@ tools/tilegen/cache/
 __pycache__
 .pytest_cache
 tools/airports/cache/
+
+# Python virtual environments
+.venv/
+venv/
+env/

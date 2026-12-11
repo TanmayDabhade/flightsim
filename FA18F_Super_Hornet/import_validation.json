@@ -1,0 +1,42 @@
+{
+  "glb": {
+    "mesh_objects": 45,
+    "bones": 45,
+    "animation_names": [
+      "Canopy_Open_FA18F_Rig",
+      "Control_Surfaces_FA18F_Rig",
+      "Gear_Retract_FA18F_Rig",
+      "Launch_Bar_Down_FA18F_Rig",
+      "Refuel_Probe_Extend_FA18F_Rig",
+      "Tailhook_Down_FA18F_Rig",
+      "Wing_Fold_FA18F_Rig"
+    ],
+    "import_succeeded": true,
+    "nose_wheel_centers_by_animation_frame": [
+      [
+        -4.50853967666626,
+        -0.18499989807605743,
+        0.28478115797042847
+      ],
+      [
+        -5.612593173980713,
+        -0.18499989807605743,
+        2.029161214828491
+      ]
+    ]
+  },
+  "fbx": {
+    "mesh_objects": 45,
+    "bones": 45,
+    "animation_names": [
+      "FA18F_Rig|FA18F_Rig|Canopy_Open",
+      "FA18F_Rig|FA18F_Rig|Control_Surfaces",
+      "FA18F_Rig|FA18F_Rig|Gear_Retract",
+      "FA18F_Rig|FA18F_Rig|Launch_Bar_Down",
+      "FA18F_Rig|FA18F_Rig|Refuel_Probe_Extend",
+      "FA18F_Rig|FA18F_Rig|Tailhook_Down",
+      "FA18F_Rig|FA18F_Rig|Wing_Fold"
+    ],
+    "import_succeeded": true
+  }
+}

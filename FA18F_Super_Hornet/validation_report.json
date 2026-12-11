@@ -1,0 +1,118 @@
+{
+  "FA18F_Collision.glb": {
+    "triangles": 60,
+    "degenerate_triangles": 0,
+    "meshes": 5,
+    "materials": 1,
+    "skins": 0,
+    "animations": [],
+    "mesh_position_bounds_min": [
+      -8.350000381469727,
+      -1.2999999523162842,
+      -2.700000047683716
+    ],
+    "mesh_position_bounds_max": [
+      8.350000381469727,
+      1.2999999523162842,
+      2.700000047683716
+    ],
+    "all_textures_embedded": true,
+    "finite_positions_normals_uvs": true,
+    "all_meshes_have_uvs": true,
+    "valid_index_ranges": true,
+    "normalized_skin_weights": true
+  },
+  "FA18F_SuperHornet_LOD0.glb": {
+    "triangles": 120832,
+    "degenerate_triangles": 0,
+    "meshes": 45,
+    "materials": 20,
+    "skins": 1,
+    "animations": [
+      "Canopy_Open",
+      "Control_Surfaces",
+      "Gear_Retract",
+      "Launch_Bar_Down",
+      "Refuel_Probe_Extend",
+      "Tailhook_Down",
+      "Wing_Fold"
+    ],
+    "mesh_position_bounds_min": [
+      -9.154999732971191,
+      0.0,
+      -6.940107822418213
+    ],
+    "mesh_position_bounds_max": [
+      9.154999732971191,
+      4.880000114440918,
+      6.940107822418213
+    ],
+    "all_textures_embedded": true,
+    "finite_positions_normals_uvs": true,
+    "all_meshes_have_uvs": true,
+    "valid_index_ranges": true,
+    "normalized_skin_weights": true
+  },
+  "FA18F_SuperHornet_LOD1.glb": {
+    "triangles": 54366,
+    "degenerate_triangles": 0,
+    "meshes": 45,
+    "materials": 20,
+    "skins": 1,
+    "animations": [
+      "Canopy_Open",
+      "Control_Surfaces",
+      "Gear_Retract",
+      "Launch_Bar_Down",
+      "Refuel_Probe_Extend",
+      "Tailhook_Down",
+      "Wing_Fold"
+    ],
+    "mesh_position_bounds_min": [
+      -9.154999732971191,
+      0.0,
+      -6.940107822418213
+    ],
+    "mesh_position_bounds_max": [
+      9.154999732971191,
+      4.880000114440918,
+      6.940107822418213
+    ],
+    "all_textures_embedded": true,
+    "finite_positions_normals_uvs": true,
+    "all_meshes_have_uvs": true,
+    "valid_index_ranges": true,
+    "normalized_skin_weights": true
+  },
+  "FA18F_SuperHornet_LOD2.glb": {
+    "triangles": 20490,
+    "degenerate_triangles": 0,
+    "meshes": 45,
+    "materials": 20,
+    "skins": 1,
+    "animations": [
+      "Canopy_Open",
+      "Control_Surfaces",
+      "Gear_Retract",
+      "Launch_Bar_Down",
+      "Refuel_Probe_Extend",
+      "Tailhook_Down",
+      "Wing_Fold"
+    ],
+    "mesh_position_bounds_min": [
+      -9.155183792114258,
+      -0.00027862106799148023,
+      -6.940107822418213
+    ],
+    "mesh_position_bounds_max": [
+      9.155000686645508,
+      4.880000114440918,
+      6.940107822418213
+    ],
+    "all_textures_embedded": true,
+    "finite_positions_normals_uvs": true,
+    "all_meshes_have_uvs": true,
+    "valid_index_ranges": true,
+    "normalized_skin_weights": true
+  }
+}

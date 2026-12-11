@@ -1,0 +1,20 @@
+{
+  "asset": "F/A-18F Super Hornet game asset",
+  "units": "meters",
+  "blender_axis": "-X forward, +Y right, +Z up",
+  "LOD0_triangles": 120832,
+  "mesh_objects": 45,
+  "bones": 45,
+  "material_count": 20,
+  "animations": [
+    "Canopy_Open",
+    "Control_Surfaces",
+    "Gear_Retract",
+    "Launch_Bar_Down",
+    "Refuel_Probe_Extend",
+    "Tailhook_Down",
+    "Wing_Fold"
+  ],
+  "LOD1_triangles": 54366,
+  "LOD2_triangles": 20490
+}

@@ -1,0 +1,186 @@
+{
+  "asset": "F-22A Raptor game asset",
+  "variant": "Single-seat F-22A",
+  "files": [
+    {
+      "path": "README.md",
+      "bytes": 8598,
+      "sha256": "360b5ff8213aa8288389cbe37db0370db65e17fabf33f1b951460786f43bed9e"
+    },
+    {
+      "path": "F22A_Raptor.blend",
+      "bytes": 2999659,
+      "sha256": "c8b0be39631c7759c1e4758f1bf8ef22a3def78b2bca72ca7e480efe930da754"
+    },
+    {
+      "path": "F22A_Raptor_LOD0.fbx",
+      "bytes": 7483356,
+      "sha256": "82537a5f5a7368334c85fbfaf3bd96dbbf448a1ab3cd6247f63ea8639146b840"
+    },
+    {
+      "path": "F22A_Raptor_LOD0.glb",
+      "bytes": 5957380,
+      "sha256": "52226ec761a5efc9c80f4e53fb43d93a2d556b2975a2927af25b2e0b1e99e17c"
+    },
+    {
+      "path": "F22A_Raptor_LOD1.glb",
+      "bytes": 3759276,
+      "sha256": "cae694022f055d902e2f6c07bbffc4956555d4f558878ec42dae885a3ed3f414"
+    },
+    {
+      "path": "F22A_Raptor_LOD2.glb",
+      "bytes": 2544196,
+      "sha256": "41ca5e43849c8d2af5fd7cbbdb087bba7940e4746f6ffb5962a5b62f03b68fe7"
+    },
+    {
+      "path": "F22A_Collision.glb",
+      "bytes": 8028,
+      "sha256": "7fecf45de5a8992798cc8e00d83d239f951c6426932b0509b78dfef7773f2a60"
+    },
+    {
+      "path": "asset_stats.json",
+      "bytes": 446,
+      "sha256": "1f9e056e8e0176170bde36ca3379139b911b9b92034bf38150a367e10b07a15b"
+    },
+    {
+      "path": "validation_report.json",
+      "bytes": 2791,
+      "sha256": "d4befd34d90a13771eccba83df1fb42320e9e5c905cfacf994c56836343583b8"
+    },
+    {
+      "path": "import_validation.json",
+      "bytes": 1089,
+      "sha256": "beb2710aee7d4ff77243f3e6cd313d661cfd9d5d77a8b2fdddb1d00da0f9bb32"
+    },
+    {
+      "path": "pose_validation.json",
+      "bytes": 5403,
+      "sha256": "222079cff6994edf00cd1a43c2636a371240862d58bc87a6cbcffc9015ca9674"
+    },
+    {
+      "path": "textures/Airframe_BaseColor.png",
+      "bytes": 664824,
+      "sha256": "0a74b8758bd21da98199148d0abb3456a7628f98c023ba54e87193f7525d42a8"
+    },
+    {
+      "path": "textures/Airframe_Normal.png",
+      "bytes": 276980,
+      "sha256": "3562c5c1c868025f419d5735175eb4ecb8c5d5b4d399edf49dbe5c23ce50e79d"
+    },
+    {
+      "path": "textures/Airframe_Roughness.png",
+      "bytes": 11919,
+      "sha256": "3c3072b6945e95f3b16d0a491435e00a4107867a4d3adb7d6381ea0b31777fab"
+    },
+    {
+      "path": "textures/Stores_BaseColor.png",
+      "bytes": 5134,
+      "sha256": "980905e4efd00a0058b5a57c187c7cdb4d9a24b445066955dae5254db15437c9"
+    },
+    {
+      "path": "textures/Stores_Normal.png",
+      "bytes": 2315,
+      "sha256": "b39760fcee6e23419e23f465d6b9af47f3254751bb2f51df42a0d0cb6b3ef8eb"
+    },
+    {
+      "path": "textures/Stores_Roughness.png",
+      "bytes": 228,
+      "sha256": "18398582bb383b05bf6e6ee594d0238f56e3d056877c87e05fc2171d7eb9e8d0"
+    },
+    {
+      "path": "textures/Tail_BaseColor.png",
+      "bytes": 15488,
+      "sha256": "c219c5b48b2dc14a3becabe75e96de2d438f1b12bd31635490e34da9bc9522e9"
+    },
+    {
+      "path": "textures/Tail_Normal.png",
+      "bytes": 4544,
+      "sha256": "72f0f964470fea5fbc7b9ba96f8c7fb4825d380934fb8cd843edf8e5f878457e"
+    },
+    {
+      "path": "textures/Tail_Roughness.png",
+      "bytes": 370,
+      "sha256": "e556d6308a2671cb92a86d05a3d1435e1092089360f0ecc3c59ed8c0af743b65"
+    },
+    {
+      "path": "source/build_raptor.py",
+      "bytes": 20229,
+      "sha256": "119bec8e333bc840ba3fe167935a2a70c78f08460dfee4ab5980de4c2481f78b"
+    },
+    {
+      "path": "source/mesh_helpers.py",
+      "bytes": 7693,
+      "sha256": "3c4619a42e08d31f604319c72d0101431e555b1a8b28982197e07cbbb407d03e"
+    },
+    {
+      "path": "source/finish_asset.py",
+      "bytes": 12609,
+      "sha256": "9c1a12a5b60ad6a57b7fa1094b97d8b951ae5a2b8d360833542801c00bb204ad"
+    },
+    {
+      "path": "source/make_textures.py",
+      "bytes": 5185,
+      "sha256": "20c2956819b52b0bb07189bfd1e4cff55d47c37225c49c31239cdba75f68e4e1"
+    },
+    {
+      "path": "source/validate_asset.py",
+      "bytes": 2690,
+      "sha256": "0c56de2fd2c47b799cdb11349c4b9487a28af0aafe9425144685a3d581d78309"
+    },
+    {
+      "path": "source/check_imports.py",
+      "bytes": 1762,
+      "sha256": "830ada29fea1c5fa11bd407f43f2eb0b9b5185ef78596777f6abb0dc73175b06"
+    },
+    {
+      "path": "source/render_checks.py",
+      "bytes": 3825,
+      "sha256": "706ed0a20122bde84ac6381bbbf2d467f9e0b25f5de2241f2d2a559ef6c90f11"
+    },
+    {
+      "path": "source/package_asset.py",
+      "bytes": 2277,
+      "sha256": "698e5886da0f1ba6f3fbe70faea60f7db9808f0adcf60067724b148842bb44a7"
+    },
+    {
+      "path": "previews/F22A_Hero.png",
+      "bytes": 2542682,
+      "sha256": "3f6009cb01efe5a8e6a6a482c98926df52d0b151476dd7a73b1430f9fee29499"
+    },
+    {
+      "path": "previews/F22A_Rear.png",
+      "bytes": 2298429,
+      "sha256": "1904d37add5c0d8e0d51308118a5f4779897fc7797984cc25e5b508127baffa6"
+    },
+    {
+      "path": "previews/F22A_Top.png",
+      "bytes": 2539956,
+      "sha256": "dbc0981c3190d9cd83ebbfc1e992bf8b4a036dd8ae2ff82a2e825f37a4650040"
+    },
+    {
+      "path": "previews/F22A_Front.png",
+      "bytes": 1016476,
+      "sha256": "c103ecfe75667661cce352738ec38f22457649b16e4d1bcce93a3ef54d4e1b96"
+    },
+    {
+      "path": "previews/F22A_Side.png",
+      "bytes": 1102326,
+      "sha256": "c32cae308d685ddb22b0ee19bc83d385adbe75a390ab7a492fe1e18c53115f48"
+    },
+    {
+      "path": "previews/F22A_Gear_Up.png",
+      "bytes": 1153894,
+      "sha256": "c0ba2a9ed8b41e6dbe66c43e79b9530ecb3b311307bf2111a155e675e85a379d"
+    },
+    {
+      "path": "previews/F22A_Bays_Open.png",
+      "bytes": 1405455,
+      "sha256": "dcbd8586f1960e4710ac3bf764f845f75466f1060ec4f29895c8b4d84eb27cd6"
+    },
+    {
+      "path": "previews/F22A_Cockpit_Open.png",
+      "bytes": 2690129,
+      "sha256": "5f983dc76ebc17cc48daf6367ab91eaf8cb2bc6e86ee37e4f9db699f1f7e43ef"
+    }
+  ]
+}
