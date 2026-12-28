@@ -6,7 +6,7 @@ use bevy::camera::{Exposure, RenderTarget, ShadowLodOrigin};
 use bevy::image::{ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
-use bevy::light::AtmosphereEnvironmentMapLight;
+use bevy::light::{AtmosphereEnvironmentMapLight, EnvironmentMapLight, GeneratedEnvironmentMapLight};
 use bevy::math::{DQuat, DVec3};
 use bevy::pbr::AtmosphereSettings;
 use bevy::post_process::bloom::Bloom;
@@ -84,7 +84,7 @@ impl Plugin for CameraPlugin {
             .add_systems(Startup, spawn_camera)
             .add_systems(Update, mouse.in_set(Frame::Input))
             .add_systems(Update, follow.in_set(Frame::Follow).after(crate::sim::follow))
-            .add_systems(Update, place.in_set(Frame::Place))
+            .add_systems(Update, (place, rest_sky_light).in_set(Frame::Place))
             .add_systems(Update, adapt_resolution.in_set(Frame::Input));
     }
 }
@@ -304,9 +304,79 @@ fn adapt_resolution(
     view.height_px = rs.size.y as f32;
 }
 
+/// Seconds between refreshes of the sky's light, and how many frames each one runs for: the first may still
+/// filter the sky as it was a frame ago.
+const SKY_LIGHT_EVERY: f32 = 1.0;
+const SKY_LIGHT_FRAMES: u32 = 2;
+
+/// When the sky's light is worth working out again.
+#[derive(Default)]
+struct SkyLight {
+    age: f32,
+    frames: u32,
+    source: Option<GeneratedEnvironmentMapLight>,
+}
+
+impl SkyLight {
+    /// Whether to work it out this frame. `moved`: the render origin jumped, so the sky may be a different one.
+    fn due(&mut self, dt: f32, moved: bool) -> bool {
+        self.age += dt;
+        if moved || self.age >= SKY_LIGHT_EVERY {
+            (self.age, self.frames) = (0.0, SKY_LIGHT_FRAMES);
+        }
+        let on = self.frames > 0;
+        self.frames = self.frames.saturating_sub(1);
+        on
+    }
+}
+
+/// The engine filters the sky into ambient light and reflections every frame, about 3 ms of a Radeon Pro 5500M
+/// whatever the resolution. The sun doesn't move, so once a second is plenty: it works on cameras that have the
+/// `GeneratedEnvironmentMapLight`, and the light it made last stays in use while that is off.
+fn rest_sky_light(
+    mut commands: Commands,
+    time: Res<Time<Real>>,
+    origin: Res<RenderOrigin>,
+    mut light: Local<SkyLight>,
+    cams: Query<(Entity, Option<&GeneratedEnvironmentMapLight>), With<EnvironmentMapLight>>,
+) {
+    let Ok((cam, live)) = cams.single() else { return };
+    if let Some(g) = live
+        && light.source.is_none()
+    {
+        light.source = Some(g.clone());
+    }
+    match (light.due(time.delta_secs(), origin.is_changed()), live) {
+        (true, None) => {
+            if let Some(g) = light.source.clone() {
+                commands.entity(cam).insert(g);
+            }
+        }
+        (false, Some(_)) => {
+            commands.entity(cam).remove::<GeneratedEnvironmentMapLight>();
+        }
+        _ => {}
+    }
+}
+
 fn place(origin: Res<RenderOrigin>, view: Res<CameraView>, mut cams: Query<&mut Transform, With<Camera3d>>) {
     for mut t in &mut cams {
         t.translation = origin.local(view.ecef);
         t.look_at(origin.local(view.target), origin.local_dir(view.up));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sky_light_rests_between_refreshes() {
+        let mut l = SkyLight::default();
+        let on: Vec<bool> = (0..20).map(|_| l.due(0.125, false)).collect();
+        // eight frames to a second, two of them working
+        let want: Vec<bool> = (1..=20).map(|i| i >= 8 && i % 8 < 2).collect();
+        assert_eq!(on, want);
+        assert!(l.due(0.125, true), "a jump refreshes at once");
     }
 }
