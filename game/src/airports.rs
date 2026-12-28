@@ -185,6 +185,12 @@ pub enum Kind {
     Terminal,
     Hangar,
     Tower,
+    Shelter,
+    Bunker,
+    Depot,
+    Barracks,
+    Tank,
+    Radar,
     Other,
 }
 
@@ -350,6 +356,12 @@ impl Airport {
                     "terminal" => Kind::Terminal,
                     "hangar" => Kind::Hangar,
                     "tower" => Kind::Tower,
+                    "shelter" => Kind::Shelter,
+                    "bunker" => Kind::Bunker,
+                    "depot" => Kind::Depot,
+                    "barracks" => Kind::Barracks,
+                    "tank" => Kind::Tank,
+                    "radar" => Kind::Radar,
                     _ => Kind::Other,
                 },
                 height: b.height.clamp(2.0, 150.0),
@@ -714,6 +726,68 @@ impl Put<'_> {
             b.idx.extend_from_slice(&[v[0], v[1], v[2], v[0], v[2], v[3]]);
         }
     }
+
+    /// A flat convex face, its corners in either order: `n` is the way it faces, as metres east, north and up.
+    fn facet(&self, b: &mut Buf, pts: &[(DVec2, f64)], n: DVec3, c: [f32; 4]) {
+        let (lat, lon) = self.ap.geo_of(pts[0].0);
+        let (east, north, up) = geo::enu(lat, lon);
+        let n = (east * n.x + north * n.y + up * n.z).normalize();
+        let mut i: Vec<u32> = pts.iter().map(|(p, h)| self.vert(b, *p, *h, n, c)).collect();
+        // the lighting takes a face's front from its winding, so it has to agree with the normal
+        let at = |i: u32| Vec3::from(b.pos[i as usize]);
+        let area: Vec3 = (1..i.len() - 1).map(|k| (at(i[k]) - at(i[0])).cross(at(i[k + 1]) - at(i[0]))).sum();
+        if area.dot(n.as_vec3()) < 0.0 {
+            i.reverse();
+        }
+        for k in 1..i.len() - 1 {
+            b.idx.extend_from_slice(&[i[0], i[k], i[k + 1]]);
+        }
+    }
+
+    /// A rounded or ridged roof over a four-sided ring, from `h0` at the eaves to `h1` along the middle of its longer
+    /// axis, with the ends closed.
+    #[allow(clippy::too_many_arguments)]
+    fn vault(&self, b: &mut Buf, ring: &[DVec2], h0: f64, h1: f64, pieces: usize, wall: [f32; 4], roof: [f32; 4]) {
+        // o -> x is across the roof, o -> y along it
+        let (o, x, y) = if ring[0].distance(ring[1]) < ring[1].distance(ring[2]) { (ring[0], ring[1], ring[3]) } else { (ring[1], ring[2], ring[0]) };
+        let (x, y) = (x - o, y - o);
+        let (across, along) = (x.normalize(), y.normalize());
+        let edge: Vec<(DVec2, f64)> = (0..=pieces)
+            .map(|k| {
+                let a = std::f64::consts::PI * k as f64 / pieces as f64;
+                (x * (0.5 - 0.5 * a.cos()), h0 + (h1 - h0) * a.sin())
+            })
+            .collect();
+        for w in edge.windows(2) {
+            let ((p, hp), (q, hq)) = (w[0], w[1]);
+            let run = (q - p).length();
+            let n = across * -(hq - hp);
+            self.facet(b, &[(o + p, hp), (o + q, hq), (o + q + y, hq), (o + p + y, hp)], DVec3::new(n.x, n.y, run), roof);
+        }
+        for (end, out) in [(DVec2::ZERO, -along), (y, along)] {
+            let pts: Vec<(DVec2, f64)> = edge.iter().map(|(p, h)| (o + *p + end, *h)).collect();
+            self.facet(b, &pts, DVec3::new(out.x, out.y, 0.0), wall);
+        }
+    }
+
+    /// Half a ball over a round ring.
+    fn dome(&self, b: &mut Buf, ring: &[DVec2], h0: f64, h1: f64, c: [f32; 4]) {
+        let mid = ring.iter().sum::<DVec2>() / ring.len() as f64;
+        let n = ring.len();
+        const STEPS: usize = 4;
+        let at = |i: usize, k: usize| {
+            let (sin, cos) = (std::f64::consts::FRAC_PI_2 * k as f64 / STEPS as f64).sin_cos();
+            (mid + (ring[i % n] - mid) * cos, h0 + (h1 - h0) * sin)
+        };
+        for i in 0..n {
+            for k in 0..STEPS {
+                let q = [at(i, k), at(i + 1, k), at(i + 1, k + 1), at(i, k + 1)];
+                let a = std::f64::consts::FRAC_PI_2 * (k as f64 + 0.5) / STEPS as f64;
+                let out = ((q[0].0 + q[1].0) * 0.5 - mid).normalize() * a.cos();
+                self.facet(b, &q, DVec3::new(out.x, out.y, a.sin()), c);
+            }
+        }
+    }
 }
 
 /// A runway end's marking frame: `s` metres from the threshold along the landing direction, `t` metres right.
@@ -916,10 +990,32 @@ fn build(ap: &Airport) -> Meshes {
             Kind::Terminal => (rgb(0.80, 0.81, 0.82), rgb(0.62, 0.63, 0.64)),
             Kind::Hangar => (rgb(0.72, 0.74, 0.76), rgb(0.58, 0.60, 0.62)),
             Kind::Tower => (rgb(0.86, 0.86, 0.84), rgb(0.30, 0.34, 0.38)),
+            Kind::Shelter => (rgb(0.50, 0.51, 0.45), rgb(0.45, 0.47, 0.40)),
+            Kind::Bunker => (rgb(0.52, 0.51, 0.46), rgb(0.36, 0.42, 0.26)), // earth and grass on top
+            Kind::Depot => (rgb(0.66, 0.60, 0.52), rgb(0.50, 0.36, 0.30)),
+            Kind::Barracks => (rgb(0.74, 0.68, 0.58), rgb(0.48, 0.30, 0.25)),
+            Kind::Tank => (rgb(0.86, 0.86, 0.84), rgb(0.76, 0.77, 0.77)),
+            Kind::Radar => (rgb(0.60, 0.61, 0.62), rgb(0.93, 0.93, 0.92)),
             Kind::Other => (rgb(0.70, 0.66, 0.60), rgb(0.42, 0.42, 0.42)),
         };
-        put.walls(&mut m.buildings, &bd.poly.ring, -1.5, bd.height, shade(wall, v));
-        put.poly(&mut m.buildings, &bd.poly, bd.height, shade(roof, v));
+        let (wall, roof) = (shade(wall, v), shade(roof, v));
+        // how much of the height is upright wall, and how many flat pieces make the roof's curve (2 is a plain ridge)
+        let (upright, pieces) = match bd.kind {
+            Kind::Hangar => (0.62, 8),
+            Kind::Shelter | Kind::Bunker => (0.25, 8),
+            Kind::Depot | Kind::Barracks => (0.7, 2),
+            _ => (1.0, 0),
+        };
+        if pieces > 0 && bd.poly.ring.len() == 4 {
+            put.walls(&mut m.buildings, &bd.poly.ring, -1.5, bd.height * upright, wall);
+            put.vault(&mut m.buildings, &bd.poly.ring, bd.height * upright, bd.height, pieces, wall, roof);
+        } else if bd.kind == Kind::Radar {
+            put.walls(&mut m.buildings, &bd.poly.ring, -1.5, bd.height * 0.4, wall);
+            put.dome(&mut m.buildings, &bd.poly.ring, bd.height * 0.4, bd.height, roof);
+        } else {
+            put.walls(&mut m.buildings, &bd.poly.ring, -1.5, bd.height, wall);
+            put.poly(&mut m.buildings, &bd.poly, bd.height, roof);
+        }
     }
     m
 }
@@ -1086,6 +1182,20 @@ mod tests {
             let n = (p1 - p0).cross(p2 - p0);
             if n.length() > 1e-3 {
                 assert!(n.dot(up) > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn every_building_is_right_side_out() {
+        for ap in &crate::bases::airports().list {
+            let b = build(ap).buildings;
+            for t in b.idx.chunks(3) {
+                let [p, q, r] = [t[0], t[1], t[2]].map(|i| Vec3::from(b.pos[i as usize]));
+                let n = (q - p).cross(r - p);
+                if n.length() > 1e-2 {
+                    assert!(n.normalize().dot(Vec3::from(b.nrm[t[0] as usize])) > 0.9, "{}", ap.ident);
+                }
             }
         }
     }

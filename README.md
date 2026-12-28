@@ -25,7 +25,7 @@ The ground is made from two text maps that are compiled into the game, so there 
 character and rebuild to change the land; coasts and hills are filled in with fixed-seed noise, so everyone gets the
 same ground. Hills, valleys, fields, woods and every single tree come out of the same maths (`theater/map.rs`,
 `theater/trees.rs`). Airfields are listed in `game/src/bases.rs`, which also levels the ground and clears the approaches
-around each one. Ident letters: B blue, R red, N neutral.
+around each one; their layouts are drawn in `game/src/layout.rs`. Ident letters: B blue, R red, N neutral.
 
 ## Multiplayer
 
