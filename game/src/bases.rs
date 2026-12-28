@@ -3,7 +3,7 @@
 
 use bevy::math::DVec2;
 
-use crate::airports::{AirportJson, AirportSet, BuildingJson, EndJson, PolyJson, RunwayJson, StandJson, TaxiwayJson};
+use crate::airports::{AirportJson, AirportSet, BuildingJson, EndJson, PolyJson, PropJson, RunwayJson, StandJson, TaxiwayJson};
 use crate::geo;
 use crate::layout::{self as lay, Layout, P};
 use crate::theater::map::{geo_of, Site};
@@ -92,9 +92,9 @@ fn number(heading: f64) -> i32 {
 
 impl Base {
     pub fn plan(&self) -> Layout {
-        match self.ident {
+        let plan = match self.ident {
             "BHAL" => lay::twin(3000.0, 1000.0, 3000.0, 0.0, 16, 9, 3),
-            "BEAS" => lay::twin(3000.0, 900.0, 2000.0, -500.0, 12, 6, 2),
+            "BEAS" => lay::triangle(2100.0),
             "RVOL" => lay::twin(3000.0, 1200.0, 2400.0, 500.0, 12, 12, 5),
             "RARK" => lay::twin(3000.0, 1080.0, 3000.0, 0.0, 14, 0, 8),
             "BROC" => lay::open_v(2800.0, 1900.0),
@@ -115,7 +115,8 @@ impl Base {
             "RSAH" => lay::strip_slant(1800.0, 6, 200.0),
             "NOAS" => lay::strip_backtrack(1500.0, 8, 250.0),
             _ => lay::strip_backtrack(1200.0, 6, 0.0), // Coral
-        }
+        };
+        plan.furnished()
     }
 
     /// Metres east and north of the middle.
@@ -198,6 +199,23 @@ impl Base {
                 .map(|b| {
                     let (pts, tris) = self.ring(&b.ring);
                     BuildingJson { kind: b.kind.into(), height: b.height, pts, tris }
+                })
+                .collect(),
+            yards: plan
+                .yards
+                .iter()
+                .map(|r| {
+                    let (pts, tris) = self.ring(r);
+                    PolyJson { pts, tris }
+                })
+                .collect(),
+            props: plan
+                .props
+                .iter()
+                .map(|p| {
+                    let [lon, lat] = self.at(p.at);
+                    let d = self.en(p.dir);
+                    PropJson { kind: p.kind.into(), lat, lon, dir: [d.x, d.y] }
                 })
                 .collect(),
             stands: plan

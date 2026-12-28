@@ -23,6 +23,14 @@ pub struct Building {
     pub ring: Vec<P>,
 }
 
+/// Something small standing about: a vehicle, a mast, a parked car. `dir` is the way it faces.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prop {
+    pub kind: &'static str,
+    pub at: P,
+    pub dir: P,
+}
+
 /// Every ring is convex; which way round it runs doesn't matter.
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
@@ -31,6 +39,39 @@ pub struct Layout {
     pub aprons: Vec<Vec<P>>,
     pub buildings: Vec<Building>,
     pub stands: Vec<P>,
+    /// Roads and car parks: paved, but nothing taxies there.
+    pub yards: Vec<Vec<P>>,
+    pub props: Vec<Prop>,
+}
+
+fn dist(a: P, b: P) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// The point of the line `a`-`b` nearest `p`.
+fn nearest(p: P, a: P, b: P) -> P {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let k = ((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / (ab[0] * ab[0] + ab[1] * ab[1]).max(1e-9);
+    add(a, ab, k.clamp(0.0, 1.0))
+}
+
+fn edges(ring: &[P]) -> impl Iterator<Item = (P, P)> + '_ {
+    (0..ring.len()).map(|i| (ring[i], ring[(i + 1) % ring.len()]))
+}
+
+fn inside(p: P, ring: &[P]) -> bool {
+    let side = |(a, b): (P, P)| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    edges(ring).all(|e| side(e) >= -1e-6) || edges(ring).all(|e| side(e) <= 1e-6)
+}
+
+/// Distance from a point to a ring, 0 inside it.
+fn ring_dist(p: P, ring: &[P]) -> f64 {
+    if inside(p, ring) { 0.0 } else { edges(ring).map(|(a, b)| dist(p, nearest(p, a, b))).fold(f64::MAX, f64::min) }
+}
+
+fn middle(ring: &[P]) -> P {
+    let n = ring.len() as f64;
+    [ring.iter().map(|p| p[0]).sum::<f64>() / n, ring.iter().map(|p| p[1]).sum::<f64>() / n]
 }
 
 fn add(p: P, d: P, k: f64) -> P {
@@ -131,10 +172,232 @@ impl Layout {
         }
     }
 
+    fn taxi_segments(&self) -> impl Iterator<Item = (P, P)> + '_ {
+        self.taxiways.iter().flat_map(|t| t.windows(2).map(|w| (w[0], w[1])))
+    }
+
+    /// Where a stand's way out meets the nearest taxiway.
+    fn way_out(&self, stand: P) -> P {
+        self.taxi_segments().map(|(a, b)| nearest(stand, a, b)).min_by(|a, b| dist(*a, stand).total_cmp(&dist(*b, stand))).unwrap_or(stand)
+    }
+
+    /// Puts a thing down if it is clear of buildings, everything else and wherever aircraft park or roll.
+    fn put(&mut self, kind: &'static str, at: P, dir: P, room: f64) -> bool {
+        let clear = self.taxi_segments().all(|(a, b)| dist(at, nearest(at, a, b)) > TAXI_WIDTH * 0.5 + 6.0)
+            && self.runways.iter().all(|r| dist(at, nearest(at, r.a, r.b)) > r.width * 0.5 + 35.0)
+            && self.buildings.iter().all(|b| ring_dist(at, &b.ring) > 4.5)
+            && self.props.iter().all(|p| dist(at, p.at) > room)
+            && self.stands.iter().all(|s| dist(at, *s) > 11.5 && dist(at, nearest(at, *s, self.way_out(*s))) > 9.0);
+        if clear {
+            self.props.push(Prop { kind, at, dir });
+        }
+        clear
+    }
+
+    fn on_ramp(&self, p: P) -> bool {
+        self.aprons.iter().any(|a| inside(p, a))
+    }
+
+    /// Whether a block of new buildings fits here, with some grass round it.
+    fn free(&self, s: (f64, f64), t: (f64, f64)) -> bool {
+        let ring = rect((s.0 - 14.0, s.1 + 14.0), (t.0 - 14.0, t.1 + 14.0));
+        let cover = |line: (P, P), gap: f64| (0..=60).any(|k| ring_dist(add(line.0, [line.1[0] - line.0[0], line.1[1] - line.0[1]], k as f64 / 60.0), &ring) < gap);
+        !self.runways.iter().any(|r| cover((r.a, r.b), 90.0))
+            && !self.taxi_segments().any(|l| cover(l, 14.0))
+            && !self.aprons.iter().chain(self.buildings.iter().map(|b| &b.ring)).any(|r| edges(r).any(|e| cover(e, 1.0)) || inside(middle(&ring), r))
+    }
+
+    /// Everything that makes a field look lived in: quarters with a car park, a road to the ramp, vehicles, lights.
+    pub fn furnished(mut self) -> Self {
+        self.forecourts();
+        self.quarters();
+        self.service();
+        self
+    }
+
+    /// Paves the gap between each hangar's doors and the ramp.
+    fn forecourts(&mut self) {
+        for b in self.buildings.iter().filter(|b| b.kind == "hangar") {
+            let gap = |(p, q): (P, P)| {
+                let mid = add(p, [q[0] - p[0], q[1] - p[1]], 0.5);
+                self.aprons.iter().map(|a| ring_dist(mid, a)).fold(f64::MAX, f64::min)
+            };
+            let Some((p, q)) = edges(&b.ring).min_by(|a, b| gap(*a).total_cmp(&gap(*b))) else { continue };
+            let deep = gap((p, q));
+            if deep < 60.0 {
+                let mid = add(p, [q[0] - p[0], q[1] - p[1]], 0.5);
+                let out = unit(middle(&b.ring), mid);
+                self.yards.push(block(mid, out, (0.0, deep + 1.0), dist(p, q) * 0.46));
+            }
+        }
+    }
+
+    /// Offices, quarters, a fire station and a car park, on the nearest free ground to the ramps.
+    fn quarters(&mut self) {
+        let big = self.runways[0].b[0] - self.runways[0].a[0] > 2000.0;
+        let (w, d) = if big { (210.0, 96.0) } else { (124.0, 84.0) };
+        let ramps: Vec<P> = self.aprons.iter().filter(|a| dist(a[0], a[1]).min(dist(a[1], a[2])) > 60.0).map(|a| middle(a)).collect();
+        let [along, across] = self.reach();
+        let mut spots: Vec<(f64, P)> = vec![];
+        for i in -60..=60 {
+            for j in -60..=60 {
+                let c = [i as f64 * 30.0, j as f64 * 15.0];
+                if c[0].abs() < along - 150.0 && c[1].abs() < across + 140.0 {
+                    let near = ramps.iter().map(|r| dist(*r, c)).fold(f64::MAX, f64::min);
+                    spots.push((near, c));
+                }
+            }
+        }
+        spots.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, c)) = spots.into_iter().find(|(_, c)| self.free((c[0] - w * 0.5, c[0] + w * 0.5), (c[1] - d * 0.5, c[1] + d * 0.5))) else { return };
+        let (s, t) = (c[0] - w * 0.5, c[1] - d * 0.5);
+        // a street down the middle, offices and the fire station on one side, quarters on the other
+        self.yards.push(rect((s - 6.0, s + w + 6.0), (t + 44.0, t + 52.0)));
+        self.build("garage", 8.0, (s, s + 34.0), (t + 12.0, t + 30.0));
+        self.yards.push(rect((s, s + 34.0), (t + 30.0, t + 45.0)));
+        for (k, kind) in [(9.0, "fire"), (25.0, "fire")] {
+            self.put(kind, [s + k, t + 37.5], [0.0, 1.0], 5.0);
+        }
+        self.build("office", 13.0, (s + 44.0, s + 84.0), (t + 8.0, t + 24.0));
+        let lots = if big { 14 } else { 8 };
+        let (p0, p1) = (s + 92.0, s + 96.0 + lots as f64 * 3.2);
+        let (p0, p1) = if big { (p0, p1) } else { (s + 92.0, s + 124.0) };
+        self.yards.push(rect((p0, p1), (t + 14.0, t + 45.0)));
+        for i in 0..lots * 2 {
+            let (col, row) = (i % lots, i / lots);
+            let x = p0 + 3.0 + col as f64 * (p1 - p0 - 6.0) / (lots - 1) as f64;
+            if (i * 7 + 3) % 5 != 0 {
+                self.put(if (i * 3) % 7 == 0 { "van" } else { "car" }, [x, t + if row == 0 { 19.0 } else { 38.0 }], [0.0, if row == 0 { -1.0 } else { 1.0 }], 2.6);
+            }
+        }
+        if big {
+            self.build("depot", 9.0, (s + 158.0, s + 206.0), (t + 10.0, t + 34.0));
+        }
+        let n = if big { 4 } else { 2 };
+        self.row("barracks", 10.0, n, s + w * 0.5, w / n as f64, w / n as f64 - 12.0, (t + 64.0, t + 78.0));
+        // the road to the ramp: along, then across, or the other way about, whichever stays clear
+        let from = [s + w * 0.5, t + 48.0];
+        let mut goals: Vec<P> = self.aprons.iter().filter(|a| dist(a[0], a[1]).min(dist(a[1], a[2])) > 60.0).flat_map(|a| edges(a).flat_map(|(p, q)| [0.15, 0.5, 0.85].map(|k| add(p, [q[0] - p[0], q[1] - p[1]], k))).collect::<Vec<_>>()).collect();
+        goals.sort_by(|a, b| dist(*a, from).total_cmp(&dist(*b, from)));
+        // crossing a taxiway only where there is no other way
+        for (g, cross) in goals.iter().map(|g| (*g, false)).chain(goals.iter().map(|g| (*g, true))) {
+            for gate in [s + 39.0, s + 88.0, s - 2.0, s + w + 2.0] {
+                let start = [gate, t + 48.0];
+                for bend in [[g[0], start[1]], [gate, g[1]]] {
+                    let legs = [(start, bend), (bend, g)];
+                    let open = legs.iter().all(|(a, b)| {
+                        (0..=40).all(|k| {
+                            let p = add(*a, [b[0] - a[0], b[1] - a[1]], k as f64 / 40.0);
+                            self.buildings.iter().all(|b| ring_dist(p, &b.ring) > 4.5)
+                                && self.props.iter().all(|q| dist(p, q.at) > 6.0)
+                                && (cross || self.taxi_segments().all(|(a, b)| dist(p, nearest(p, a, b)) > 16.0))
+                                && self.runways.iter().all(|r| dist(p, nearest(p, r.a, r.b)) > 80.0)
+                        })
+                    });
+                    if open {
+                        for (a, b) in legs {
+                            if dist(a, b) > 0.5 {
+                                self.yards.push(block(a, unit(a, b), (-3.5, dist(a, b) + 3.5), 3.5));
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Vehicles and gear round the stands and hangars, floodlights along the ramps, a windsock.
+    fn service(&mut self) {
+        for (i, s) in self.stands.clone().into_iter().enumerate() {
+            let q = self.way_out(s);
+            if dist(q, s) < 1.0 {
+                continue;
+            }
+            let out = unit(s, q);
+            let side = right(out);
+            // each kind of gear in its own place round the parked jet; what has no room is left out
+            let mut near = |kind, back: f64, off: f64, dir: P, room: f64| {
+                let at = add(add(s, out, -back), side, off);
+                if self.on_ramp(at) {
+                    self.put(kind, at, dir, room);
+                }
+            };
+            match i % 4 {
+                0 => near("fuel", 6.0, 17.5, out, 9.0),
+                1 => near("tug", 14.0, 4.0, side, 6.0),
+                2 => near("loader", 9.0, -15.0, out, 7.0),
+                _ => near("van", 13.0, -9.0, side, 6.0),
+            }
+            near("power", 11.0, 8.5, side, 4.0);
+            if i % 2 == 0 {
+                near("cart", 12.5, -4.0, side, 4.0);
+            }
+        }
+        // between the hangar doors, and outside the other sheds
+        for b in self.buildings.clone() {
+            let kinds: &[&'static str] = match b.kind {
+                "hangar" => &["tug", "stairs", "cart", "van"],
+                "depot" => &["truck", "truck", "loader"],
+                "terminal" => &["bus", "cart", "cart", "van", "stairs"],
+                "tank" | "bunker" => &["truck"],
+                "barracks" | "office" => &["car", "van"],
+                _ => &[],
+            };
+            let first = b.ring[0][0].abs() as usize % 3;
+            let mut k = first;
+            let c = middle(&b.ring);
+            for (p, q) in edges(&b.ring) {
+                let (along, len) = (unit(p, q), dist(p, q));
+                let mut out = right(along);
+                let mid = add(p, along, len * 0.5);
+                if dist(add(mid, out, 1.0), c) < dist(mid, c) {
+                    out = [-out[0], -out[1]];
+                }
+                if len < 12.0 || kinds.is_empty() {
+                    continue;
+                }
+                for f in [0.12, 0.88] {
+                    let at = add(add(p, along, len * f), out, 6.5);
+                    let paved = self.on_ramp(at) || self.yards.iter().any(|y| inside(at, y));
+                    if k < first + 2 && (paved || matches!(b.kind, "depot" | "tank" | "bunker")) && self.put(kinds[k % kinds.len()], at, along, 8.0) {
+                        k += 1;
+                    }
+                }
+            }
+        }
+        for a in self.aprons.clone() {
+            if dist(a[0], a[1]).min(dist(a[1], a[2])) < 60.0 {
+                continue;
+            }
+            let c = middle(&a);
+            for (p, q) in edges(&a) {
+                let n = (dist(p, q) / 25.0).ceil() as usize;
+                for i in 0..=n {
+                    let at = add(p, [q[0] - p[0], q[1] - p[1]], i as f64 / n as f64);
+                    let at = add(at, unit(c, at), 3.0);
+                    if !self.on_ramp(at) && !self.yards.iter().any(|y| inside(at, y)) && self.props.iter().all(|o| o.kind != "light" || dist(o.at, at) > 55.0) {
+                        self.put("light", at, unit(at, c), 4.0);
+                    }
+                }
+            }
+        }
+        for r in self.runways.clone() {
+            let d = unit(r.a, r.b);
+            for (end, d) in [(r.a, d), (r.b, [-d[0], -d[1]])] {
+                for off in [-1.0, 1.0].map(|k| k * (r.width * 0.5 + 45.0)) {
+                    if self.put("sock", add(add(end, d, 330.0), right(d), off), d, 6.0) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     /// How far everything reaches from the middle: (along, across), m.
     pub fn reach(&self) -> P {
         let runways = self.runways.iter().flat_map(|r| [r.a, r.b]);
-        let rest = self.taxiways.iter().chain(&self.aprons).chain(self.buildings.iter().map(|b| &b.ring)).flatten().copied();
+        let rest = self.taxiways.iter().chain(&self.aprons).chain(&self.yards).chain(self.buildings.iter().map(|b| &b.ring)).flatten().copied();
         runways.chain(rest).fold([0.0, 0.0], |m, p| [f64::max(m[0], p[0].abs()), f64::max(m[1], p[1].abs())])
     }
 }
@@ -177,8 +440,50 @@ pub fn twin(length: f64, apart: f64, second: f64, stagger: f64, n: usize, m: usi
         l.tanks(3, w * 0.55, tb - 136.0);
     } else {
         l.row("barracks", 12.0, 5, 0.0, 75.0, 55.0, (tb - 75.0, tb - 57.0));
+        l.tanks(4, 200.0, tb - 66.0);
     }
     l.radar(-length * 0.5, 0.0);
+    l
+}
+
+/// Three runways round a triangle, one into the wind whatever it does, with the ramps in the middle. Their ends stop
+/// short of the corners, so none crosses another.
+pub fn triangle(length: f64) -> Layout {
+    let mut l = Layout::default();
+    let side = length + 700.0;
+    let deep = side * 0.75f64.sqrt() / 3.0; // from the middle to each side
+    let mut inner = vec![];
+    for k in 0..3 {
+        let (sin, cos) = (k as f64 * std::f64::consts::TAU / 3.0).sin_cos();
+        let (d, out) = ([cos, sin], [sin, -cos]);
+        let mid = add([0.0, 0.0], out, deep);
+        let (a, b) = (add(mid, d, -length * 0.5), add(mid, d, length * 0.5));
+        l.runway(a, b, 45.0);
+        let e = length * 0.5 - 30.0;
+        let lane = |u: f64| add(add(mid, d, u), out, -170.0);
+        for u in [-e, 0.0, e] {
+            l.taxi(&[add(mid, d, u), lane(u)]);
+        }
+        inner.extend([lane(-e), lane(e)]);
+    }
+    inner.push(inner[0]);
+    l.taxi(&inner);
+    // the ramps back on to each other across a street of hangars
+    let top = -deep + 170.0;
+    l.apron((-330.0, 330.0), (top, top + 125.0));
+    l.park(14, 0.0, GAP, top + 88.0);
+    l.row("hangar", 16.0, 5, 0.0, 100.0, 70.0, (top + 137.0, top + 187.0));
+    l.tower(-310.0, top + 165.0);
+    let low = top + 330.0;
+    l.taxi(&[[-420.0, top], [-420.0, low], [420.0, low], [420.0, top]]);
+    l.apron((-250.0, 250.0), (low - 110.0, low));
+    l.park(10, 0.0, GAP, low - 78.0);
+    for i in 0..6 {
+        l.shelter([-155.0 + 62.0 * i as f64, low], [0.0, 1.0]);
+    }
+    l.tanks(4, 285.0, top + 165.0);
+    l.radar(560.0, top + 120.0);
+    l.row("bunker", 6.0, 3, -580.0, 60.0, 36.0, (top + 60.0, top + 84.0));
     l
 }
 
@@ -346,15 +651,14 @@ pub fn mountain(length: f64) -> Layout {
     for i in 0..10 {
         l.shelter([-690.0 + 105.0 * i as f64, -150.0], [0.0, -1.0]);
     }
-    l.taxi(&[[120.0, 0.0], [120.0, 215.0]]);
-    l.apron((55.0, 185.0), (95.0, 240.0));
-    for t in [130.0, 190.0] {
-        l.stands.extend([[78.0, t], [162.0, t]]);
-    }
-    l.tower(20.0, 150.0);
-    l.build("hangar", 14.0, (205.0, 255.0), (110.0, 175.0));
+    // the open ramp, across the runway from the cliff
+    l.taxi(&[[-150.0, 0.0], [-150.0, 140.0], [250.0, 140.0], [250.0, 0.0]]);
+    l.apron((-130.0, 230.0), (140.0, 250.0));
+    l.park(7, 50.0, GAP, 215.0);
+    l.row("hangar", 14.0, 3, 50.0, 85.0, 62.0, (262.0, 308.0));
+    l.tower(-155.0, 230.0);
     l.row("bunker", 6.0, 3, -950.0, 60.0, 36.0, (-230.0, -206.0));
-    l.tanks(3, 310.0, 140.0);
+    l.tanks(3, 290.0, 230.0);
     l.radar(700.0, 160.0);
     l
 }
@@ -428,6 +732,7 @@ pub fn strip_backtrack(length: f64, n: usize, at: f64) -> Layout {
         l.stands.push([at + if i % 2 == 0 { -41.0 } else { 41.0 }, 48.0 + (i / 2) as f64 * 48.0]);
     }
     l.build("hangar", 12.0, (at - 130.0, at - 80.0), (30.0, 80.0));
+    l.build("hangar", 12.0, (at - 30.0, at + 30.0), (22.0 + deep, 64.0 + deep));
     l.build("barracks", 7.0, (at + 80.0, at + 125.0), (30.0, 44.0));
     l.tower(at + 95.0, 75.0);
     l.tanks(2, at - 118.0, 105.0);
@@ -447,12 +752,14 @@ pub fn strip_ends(length: f64, n: usize) -> Layout {
             l.shelter([s - d * (68.0 + 56.0 * i as f64), d * 130.0], [0.0, d]);
         }
     }
-    let s = length * 0.5 - 340.0;
-    l.tower(0.0, 90.0);
-    l.build("hangar", 12.0, (-80.0, -25.0), (70.0, 112.0));
-    l.build("barracks", 7.0, (30.0, 75.0), (80.0, 94.0));
-    l.tanks(3, 20.0, -90.0);
-    l.radar(-s * 0.35, -110.0);
+    // the open ramp between them, beside the middle of the runway
+    l.taxi(&[[-125.0, 0.0], [-125.0, 130.0], [125.0, 130.0], [125.0, 0.0]]);
+    l.apron((-110.0, 110.0), (130.0, 235.0));
+    l.park(4, 0.0, GAP, 203.0);
+    l.row("hangar", 12.0, 2, -20.0, 78.0, 54.0, (246.0, 288.0));
+    l.tower(75.0, 262.0);
+    l.tanks(3, -205.0, 215.0);
+    l.radar(-160.0, -110.0);
     l
 }
 
@@ -466,18 +773,22 @@ pub fn strip_loop(length: f64, n: usize, at: f64) -> Layout {
     let ring: Vec<P> = (0..=20).map(|i| (i as f64 * std::f64::consts::TAU / 20.0).sin_cos()).map(|(sin, cos)| [c[0] - r * sin, c[1] - r * cos]).collect();
     l.taxi(&ring);
     l.taxi(&[[at, t0], ring[0]]);
-    for i in 0..n {
-        // round the far side, clear of the way in
-        let a = std::f64::consts::PI * (0.42 + 1.16 * i as f64 / (n as f64 - 1.0));
+    // pads down both sides of the loop, and an open ramp along the far edge of it
+    let pads = n - 4;
+    for i in 0..pads {
+        let a = std::f64::consts::PI * (0.36 + 0.2 * (i / 2) as f64) * if i % 2 == 0 { 1.0 } else { -1.0 };
         let d = [-a.sin(), -a.cos()];
         let from = add(c, d, r * 0.985);
         l.aprons.push(block(from, d, (0.0, 52.0), 15.0));
         l.stands.push(add(from, d, 34.0));
     }
-    l.tower(at, c[1]);
-    l.build("hangar", 11.0, (at - 62.0, at - 22.0), (c[1] - 18.0, c[1] + 18.0));
-    l.tanks(2, at + 28.0, c[1]);
-    l.build("barracks", 7.0, (at + 70.0, at + 115.0), (t0 + 65.0, t0 + 79.0));
+    let far = c[1] + r;
+    l.taxi(&[[at - 120.0, far], [at, far], [at + 120.0, far]]); // through the loop's own corner, to join it
+    l.apron((at - 115.0, at + 115.0), (far, far + 105.0));
+    l.park(4, at, GAP, far + 72.0);
+    l.row("hangar", 12.0, 2, at - 25.0, 78.0, 54.0, (far + 116.0, far + 158.0));
+    l.tower(at + 75.0, far + 132.0);
+    l.tanks(3, at - 28.0, c[1]);
     l
 }
 
@@ -516,18 +827,7 @@ mod tests {
     }
 
     fn seg_dist(p: P, a: P, b: P) -> f64 {
-        let ab = [b[0] - a[0], b[1] - a[1]];
-        let k = (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / (ab[0] * ab[0] + ab[1] * ab[1])).clamp(0.0, 1.0);
-        (p[0] - a[0] - ab[0] * k).hypot(p[1] - a[1] - ab[1] * k)
-    }
-
-    fn edges(ring: &[P]) -> impl Iterator<Item = (P, P)> + '_ {
-        (0..ring.len()).map(|i| (ring[i], ring[(i + 1) % ring.len()]))
-    }
-
-    fn inside(p: P, ring: &[P]) -> bool {
-        let side = |(a, b): (P, P)| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
-        edges(ring).all(|e| side(e) >= -1e-6) || edges(ring).all(|e| side(e) <= 1e-6)
+        dist(p, nearest(p, a, b))
     }
 
     /// Points every couple of metres over a convex ring.
@@ -633,6 +933,29 @@ mod tests {
         for (i, (a, x)) in all.iter().enumerate() {
             for (b, y) in &all[..i] {
                 assert!(x.taxiways != y.taxiways || x.stands != y.stands, "{a} and {b} are the same");
+            }
+        }
+    }
+
+    #[test]
+    fn every_field_has_a_ramp_hangars_buildings_and_vehicles() {
+        for (id, l) in all() {
+            let count = |kind: &str| l.buildings.iter().filter(|b| b.kind == kind).count();
+            let ramp = l.aprons.iter().map(|a| l.stands.iter().filter(|s| inside(**s, a)).count()).max().unwrap();
+            assert!(ramp >= 4, "{id}: the biggest ramp holds {ramp}");
+            assert!(count("hangar") >= 2, "{id}: {} hangars", count("hangar"));
+            for kind in ["tower", "office", "garage", "barracks", "tank"] {
+                assert!(count(kind) >= 1, "{id} has no {kind}");
+            }
+            assert!(l.yards.len() >= 4, "{id}: no road from the quarters to the ramp");
+            let props = |kinds: &[&str]| l.props.iter().filter(|p| kinds.contains(&p.kind)).count();
+            assert!(props(&["fuel", "tug", "loader", "van", "truck", "stairs", "bus", "fire"]) >= 7, "{id}: {} vehicles", props(&["fuel", "tug", "loader", "van", "truck", "stairs", "bus", "fire"]));
+            assert!(props(&["fuel"]) >= 1 && props(&["light"]) >= 3 && props(&["sock"]) >= 1, "{id}");
+            for p in &l.props {
+                for (a, b) in segments(&l) {
+                    assert!(seg_dist(p.at, a, b) > 17.0, "{id}: a {} is on a taxiway", p.kind);
+                }
+                assert!(l.stands.iter().all(|s| dist(*s, p.at) > 11.0), "{id}: a {} is on a stand", p.kind);
             }
         }
     }

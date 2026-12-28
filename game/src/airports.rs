@@ -63,6 +63,20 @@ pub struct AirportJson {
     pub buildings: Vec<BuildingJson>,
     #[serde(default)]
     pub stands: Vec<StandJson>,
+    /// Roads, car parks and forecourts.
+    #[serde(default)]
+    pub yards: Vec<PolyJson>,
+    #[serde(default)]
+    pub props: Vec<PropJson>,
+}
+
+/// A vehicle, floodlight or windsock; `dir` is the way it faces, metres east and north.
+#[derive(Deserialize)]
+pub struct PropJson {
+    pub kind: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub dir: [f64; 2],
 }
 
 #[derive(Deserialize)]
@@ -191,7 +205,16 @@ pub enum Kind {
     Barracks,
     Tank,
     Radar,
+    Office,
+    Garage,
     Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct Prop {
+    pub kind: String,
+    pub pos: DVec2,
+    pub dir: DVec2,
 }
 
 #[derive(Clone, Debug)]
@@ -237,6 +260,8 @@ pub struct Airport {
     pub aprons: Vec<Poly>,
     pub buildings: Vec<Building>,
     pub stands: Vec<Stand>,
+    pub yards: Vec<Poly>,
+    pub props: Vec<Prop>,
     prims: Vec<Prim>,
     /// Uniform grid over the airport (expanded by `REACH`): the prims that matter in each cell.
     grid_min: DVec2,
@@ -348,6 +373,12 @@ impl Airport {
             .collect();
         let valid = |p: &Poly| p.ring.len() >= 3 && !p.tris.is_empty() && p.tris.iter().all(|&i| (i as usize) < p.ring.len());
         let aprons: Vec<Poly> = j.aprons.iter().map(|a| Poly { ring: ring(&a.pts), tris: a.tris.clone() }).filter(valid).collect();
+        let yards: Vec<Poly> = j.yards.iter().map(|a| Poly { ring: ring(&a.pts), tris: a.tris.clone() }).filter(valid).collect();
+        let props: Vec<Prop> = j
+            .props
+            .iter()
+            .map(|p| Prop { kind: p.kind.clone(), pos: local(p.lon, p.lat), dir: DVec2::from(p.dir).normalize_or(DVec2::Y) })
+            .collect();
         let buildings: Vec<Building> = j
             .buildings
             .iter()
@@ -362,6 +393,8 @@ impl Airport {
                     "barracks" => Kind::Barracks,
                     "tank" => Kind::Tank,
                     "radar" => Kind::Radar,
+                    "office" => Kind::Office,
+                    "garage" => Kind::Garage,
                     _ => Kind::Other,
                 },
                 height: b.height.clamp(2.0, 150.0),
@@ -399,7 +432,7 @@ impl Airport {
                 prims.push(Prim { shape: Shape::Seg { a: w[0], b: w[1], hw: t.width * 0.5 }, pave: Some(Pave::Taxiway), height: 0.0 });
             }
         }
-        for a in &aprons {
+        for a in aprons.iter().chain(&yards) {
             prims.push(Prim { shape: Shape::Poly { ring: a.ring.clone() }, pave: Some(Pave::Apron), height: 0.0 });
         }
         for b in &buildings {
@@ -440,6 +473,8 @@ impl Airport {
             aprons,
             buildings,
             stands,
+            yards,
+            props,
             prims,
             grid_min: lo,
             grid_n: (nx, ny),
@@ -622,6 +657,31 @@ struct Buf {
     idx: Vec<u32>,
 }
 
+/// What a building face is made of, for the building finish in pavement.wgsl (the numbers are shared with it).
+/// Those faces use the buffer differently: `uv` is metres along the face and up it, `lane` is this number and the
+/// face's width, and the colour's alpha is the height its pattern fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Skin {
+    Plain = 0,
+    Sheet = 1,
+    Office = 2,
+    Brick = 3,
+    HangarDoor = 4,
+    SheetRoof = 5,
+    Glass = 6,
+    Concrete = 7,
+    Earth = 8,
+    Tiles = 9,
+    FlatRoof = 10,
+    Steel = 11,
+    RollerDoors = 12,
+    Cab = 13,
+    Mouth = 14,
+}
+
+/// Colour, material and pattern height of a face.
+type Look = ([f32; 4], Skin, f64);
+
 /// `Buf::lane` for surfaces that are not a strip (aprons, roofs): far outside any lane.
 const NO_LANE: [f32; 2] = [0.0, 9.0];
 
@@ -658,6 +718,13 @@ impl Put<'_> {
         b.uv.push([p.x as f32, p.y as f32]);
         b.lane.push(lane);
         b.pos.len() as u32 - 1
+    }
+
+    /// A corner of a building face, `uv` metres along and up it.
+    fn vert_skin(&self, b: &mut Buf, (p, h): (DVec2, f64), n: DVec3, (c, skin, top): Look, uv: DVec2, width: f64) -> u32 {
+        let i = self.vert_lane(b, p, h, n, [c[0], c[1], c[2], top as f32], [skin as u8 as f32, width as f32]);
+        b.uv[i as usize] = uv.as_vec2().to_array();
+        i
     }
 
     /// A flat quad at height `h`, any winding (it's made counter-clockwise from above); `lane` gives each
@@ -710,29 +777,27 @@ impl Put<'_> {
         b.idx.extend(poly.tris.iter().map(|i| base + i));
     }
 
-    fn walls(&self, b: &mut Buf, ring: &[DVec2], h0: f64, h1: f64, c: [f32; 4]) {
+    /// Upright walls round a counter-clockwise ring; `look` says what edge number `i` is made of.
+    fn walls(&self, b: &mut Buf, ring: &[DVec2], h0: f64, h1: f64, look: impl Fn(usize) -> Look) {
         let n = ring.len();
         for i in 0..n {
             let (p, q) = (ring[i], ring[(i + 1) % n]);
             let e = q - p;
-            if e.length() < 1e-3 {
+            let len = e.length();
+            if len < 1e-3 {
                 continue;
             }
-            let out = DVec2::new(e.y, -e.x).normalize();
-            let (lat, lon) = self.ap.geo_of((p + q) * 0.5);
-            let (east, north, _) = geo::enu(lat, lon);
-            let nn = east * out.x + north * out.y;
-            let v = [self.vert(b, p, h0, nn, c), self.vert(b, q, h0, nn, c), self.vert(b, q, h1, nn, c), self.vert(b, p, h1, nn, c)];
-            b.idx.extend_from_slice(&[v[0], v[1], v[2], v[0], v[2], v[3]]);
+            self.facet(b, &[(p, h0), (q, h0), (q, h1), (p, h1)], DVec3::new(e.y, -e.x, 0.0), look(i), |at, h| DVec2::new((at - p).dot(e) / len, h), len);
         }
     }
 
-    /// A flat convex face, its corners in either order: `n` is the way it faces, as metres east, north and up.
-    fn facet(&self, b: &mut Buf, pts: &[(DVec2, f64)], n: DVec3, c: [f32; 4]) {
+    /// A flat convex face, its corners in either order: `n` is the way it faces, as metres east, north and up, and
+    /// `uv` gives a corner's place in the face's pattern.
+    fn facet(&self, b: &mut Buf, pts: &[(DVec2, f64)], n: DVec3, look: Look, uv: impl Fn(DVec2, f64) -> DVec2, width: f64) {
         let (lat, lon) = self.ap.geo_of(pts[0].0);
         let (east, north, up) = geo::enu(lat, lon);
         let n = (east * n.x + north * n.y + up * n.z).normalize();
-        let mut i: Vec<u32> = pts.iter().map(|(p, h)| self.vert(b, *p, *h, n, c)).collect();
+        let mut i: Vec<u32> = pts.iter().map(|&(p, h)| self.vert_skin(b, (p, h), n, look, uv(p, h), width)).collect();
         // the lighting takes a face's front from its winding, so it has to agree with the normal
         let at = |i: u32| Vec3::from(b.pos[i as usize]);
         let area: Vec3 = (1..i.len() - 1).map(|k| (at(i[k]) - at(i[0])).cross(at(i[k + 1]) - at(i[0]))).sum();
@@ -744,13 +809,19 @@ impl Put<'_> {
         }
     }
 
-    /// A rounded or ridged roof over a four-sided ring, from `h0` at the eaves to `h1` along the middle of its longer
-    /// axis, with the ends closed.
+    /// A flat roof over a convex ring.
+    fn lid(&self, b: &mut Buf, ring: &[DVec2], h: f64, look: Look) {
+        let pts: Vec<(DVec2, f64)> = ring.iter().map(|p| (*p, h)).collect();
+        self.facet(b, &pts, DVec3::Z, look, |p, _| p - ring[0], ring[0].distance(ring[1]));
+    }
+
+    /// A rounded or ridged roof over a four-sided ring, from `h0` at the eaves to `h1` along the middle. Edge `front`
+    /// of the ring and the one opposite are its closed ends.
     #[allow(clippy::too_many_arguments)]
-    fn vault(&self, b: &mut Buf, ring: &[DVec2], h0: f64, h1: f64, pieces: usize, wall: [f32; 4], roof: [f32; 4]) {
+    fn vault(&self, b: &mut Buf, ring: &[DVec2], front: usize, h0: f64, h1: f64, pieces: usize, ends: [Look; 2], roof: Look) {
         // o -> x is across the roof, o -> y along it
-        let (o, x, y) = if ring[0].distance(ring[1]) < ring[1].distance(ring[2]) { (ring[0], ring[1], ring[3]) } else { (ring[1], ring[2], ring[0]) };
-        let (x, y) = (x - o, y - o);
+        let o = ring[front];
+        let (x, y) = (ring[(front + 1) % 4] - o, ring[(front + 3) % 4] - o);
         let (across, along) = (x.normalize(), y.normalize());
         let edge: Vec<(DVec2, f64)> = (0..=pieces)
             .map(|k| {
@@ -758,20 +829,24 @@ impl Put<'_> {
                 (x * (0.5 - 0.5 * a.cos()), h0 + (h1 - h0) * a.sin())
             })
             .collect();
+        let mut gone = 0.0; // metres round the curve so far
         for w in edge.windows(2) {
             let ((p, hp), (q, hq)) = (w[0], w[1]);
             let run = (q - p).length();
             let n = across * -(hq - hp);
-            self.facet(b, &[(o + p, hp), (o + q, hq), (o + q + y, hq), (o + p + y, hp)], DVec3::new(n.x, n.y, run), roof);
+            let piece = run.hypot(hq - hp);
+            let uv = |at: DVec2, _: f64| DVec2::new((at - o).dot(along), gone + ((at - o - p).dot(across) / run).clamp(0.0, 1.0) * piece);
+            self.facet(b, &[(o + p, hp), (o + q, hq), (o + q + y, hq), (o + p + y, hp)], DVec3::new(n.x, n.y, run), roof, uv, y.length());
+            gone += piece;
         }
-        for (end, out) in [(DVec2::ZERO, -along), (y, along)] {
+        for (i, (end, out)) in [(DVec2::ZERO, -along), (y, along)].into_iter().enumerate() {
             let pts: Vec<(DVec2, f64)> = edge.iter().map(|(p, h)| (o + *p + end, *h)).collect();
-            self.facet(b, &pts, DVec3::new(out.x, out.y, 0.0), wall);
+            self.facet(b, &pts, DVec3::new(out.x, out.y, 0.0), ends[i], |at, h| DVec2::new((at - o).dot(across), h), x.length());
         }
     }
 
     /// Half a ball over a round ring.
-    fn dome(&self, b: &mut Buf, ring: &[DVec2], h0: f64, h1: f64, c: [f32; 4]) {
+    fn dome(&self, b: &mut Buf, ring: &[DVec2], h0: f64, h1: f64, look: Look) {
         let mid = ring.iter().sum::<DVec2>() / ring.len() as f64;
         let n = ring.len();
         const STEPS: usize = 4;
@@ -784,9 +859,229 @@ impl Put<'_> {
                 let q = [at(i, k), at(i + 1, k), at(i + 1, k + 1), at(i, k + 1)];
                 let a = std::f64::consts::FRAC_PI_2 * (k as f64 + 0.5) / STEPS as f64;
                 let out = ((q[0].0 + q[1].0) * 0.5 - mid).normalize() * a.cos();
-                self.facet(b, &q, DVec3::new(out.x, out.y, a.sin()), c);
+                self.facet(b, &q, DVec3::new(out.x, out.y, a.sin()), look, |p, _| p - mid, 1.0);
             }
         }
+    }
+
+    /// A box standing at `f`: `s` along it, `t` to its right, `h` up.
+    fn cuboid(&self, b: &mut Buf, f: &Frame, s: (f64, f64), t: (f64, f64), h: (f64, f64), look: Look) {
+        let ring = [f.at(s.0, t.1), f.at(s.1, t.1), f.at(s.1, t.0), f.at(s.0, t.0)];
+        self.walls(b, &ring, h.0, h.1, |_| look);
+        self.lid(b, &ring, h.1, look);
+    }
+}
+
+/// Which edge of a building's footprint faces the pavement: where its doors go.
+fn front(ap: &Airport, ring: &[DVec2]) -> usize {
+    let gap = |i: usize| {
+        let mid = (ring[i] + ring[(i + 1) % ring.len()]) * 0.5;
+        ap.aprons.iter().chain(&ap.yards).map(|a| if point_in(mid, &a.ring) { 0.0 } else { ring_gap(mid, &a.ring) }).fold(f64::MAX, f64::min)
+    };
+    (0..ring.len()).min_by(|a, b| gap(*a).total_cmp(&gap(*b))).unwrap_or(0)
+}
+
+fn ring_gap(p: DVec2, ring: &[DVec2]) -> f64 {
+    (0..ring.len()).map(|i| seg_dist(p, ring[i], ring[(i + 1) % ring.len()])).fold(f64::MAX, f64::min)
+}
+
+/// One building: walls, doors, windows and roof to suit its kind. `v` varies its tone.
+fn building(put: &Put, b: &mut Buf, bd: &Building, v: f32) {
+    let (wall, roof) = match bd.kind {
+        Kind::Terminal => (rgb(0.80, 0.81, 0.82), rgb(0.62, 0.63, 0.64)),
+        Kind::Hangar => (rgb(0.70, 0.73, 0.75), rgb(0.55, 0.59, 0.62)),
+        Kind::Tower => (rgb(0.80, 0.79, 0.75), rgb(0.32, 0.35, 0.38)),
+        Kind::Shelter => (rgb(0.52, 0.52, 0.46), rgb(0.47, 0.49, 0.41)),
+        Kind::Bunker => (rgb(0.55, 0.54, 0.49), rgb(0.33, 0.40, 0.22)), // earth and grass on top
+        Kind::Depot => (rgb(0.68, 0.64, 0.55), rgb(0.45, 0.48, 0.47)),
+        Kind::Barracks => (rgb(0.62, 0.42, 0.32), rgb(0.42, 0.27, 0.22)),
+        Kind::Tank => (rgb(0.86, 0.86, 0.84), rgb(0.76, 0.77, 0.77)),
+        Kind::Radar => (rgb(0.62, 0.62, 0.60), rgb(0.93, 0.93, 0.92)),
+        Kind::Office => (rgb(0.80, 0.76, 0.68), rgb(0.48, 0.48, 0.47)),
+        Kind::Garage => (rgb(0.66, 0.30, 0.25), rgb(0.48, 0.48, 0.47)),
+        Kind::Other => (rgb(0.70, 0.66, 0.60), rgb(0.42, 0.42, 0.42)),
+    };
+    let (wall, roof) = (shade(wall, v), shade(roof, v));
+    let (ring, h) = (&bd.poly.ring[..], bd.height);
+    let (door, four) = (front(put.ap, ring), ring.len() == 4);
+    // walls to `upright` of the height, then a roof curved in `pieces` (2 is a plain ridge) from the doors to the back
+    let arched = |b: &mut Buf, upright: f64, pieces: usize, front: usize, face: Skin, side: Skin, top: Skin| {
+        let of = |s: Skin| (wall, s, h);
+        put.walls(b, ring, -1.5, h * upright, |i| of(if i == front { face } else { side }));
+        put.vault(b, ring, front, h * upright, h, pieces, [of(face), of(side)], (roof, top, h));
+    };
+    let gable = if four && ring[0].distance(ring[1]) < ring[1].distance(ring[2]) { 0 } else { 1 };
+    match bd.kind {
+        Kind::Hangar if four => arched(b, 0.62, 10, door, Skin::HangarDoor, Skin::Sheet, Skin::SheetRoof),
+        Kind::Shelter if four => arched(b, 0.25, 8, door, Skin::Mouth, Skin::Concrete, Skin::Concrete),
+        Kind::Bunker if four => arched(b, 0.25, 8, door, Skin::Mouth, Skin::Concrete, Skin::Earth),
+        Kind::Barracks if four => arched(b, 0.7, 2, gable, Skin::Brick, Skin::Brick, Skin::Tiles),
+        Kind::Depot if four => {
+            put.walls(b, ring, -1.5, h * 0.7, |i| (wall, if i % 2 == gable { Skin::Sheet } else { Skin::RollerDoors }, h * 0.7));
+            put.vault(b, ring, gable, h * 0.7, h, 2, [(wall, Skin::Sheet, h); 2], (roof, Skin::SheetRoof, h));
+        }
+        Kind::Radar => {
+            put.walls(b, ring, -1.5, h * 0.4, |_| (wall, Skin::Concrete, h));
+            put.dome(b, ring, h * 0.4, h, (roof, Skin::Plain, h));
+        }
+        Kind::Tank => {
+            put.walls(b, ring, -1.5, h, |_| (wall, Skin::Steel, h));
+            put.lid(b, ring, h, (roof, Skin::Plain, h));
+        }
+        Kind::Tower => {
+            // a shaft, a wider room of slanted glass on top, a flat hat and an aerial
+            let mid = ring.iter().sum::<DVec2>() / ring.len() as f64;
+            let grown = |k: f64| (0..8).map(|i| (i as f64 + 0.5) * std::f64::consts::TAU / 8.0).map(|a| mid + DVec2::new(a.cos(), a.sin()) * k).collect::<Vec<_>>();
+            put.walls(b, ring, -1.5, h * 0.78, |_| (wall, Skin::Concrete, h));
+            let deck = grown(9.0);
+            put.walls(b, &deck, h * 0.76, h * 0.8, |_| (wall, Skin::Plain, h));
+            put.lid(b, &deck, h * 0.8, (roof, Skin::Plain, h));
+            put.walls(b, &grown(7.4), h * 0.8, h * 0.95, |_| (roof, Skin::Cab, h));
+            let hat = grown(8.4);
+            put.walls(b, &hat, h * 0.95, h, |_| (wall, Skin::Plain, h));
+            put.lid(b, &hat, h, (roof, Skin::Plain, h));
+            let f = Frame { o: mid, dir: DVec2::Y, right: DVec2::X };
+            put.cuboid(b, &f, (-0.15, 0.15), (-0.15, 0.15), (h, h + 7.0), (roof, Skin::Plain, h));
+        }
+        _ => {
+            let (face, side) = match bd.kind {
+                Kind::Terminal => (Skin::Glass, Skin::Glass),
+                Kind::Garage => (Skin::RollerDoors, Skin::Plain),
+                _ => (Skin::Office, Skin::Office),
+            };
+            // the walls stand a little proud of the roof
+            put.walls(b, ring, -1.5, h, |i| (wall, if i == door { face } else { side }, h));
+            put.lid(b, ring, h - 0.6, (roof, Skin::FlatRoof, h));
+            if four {
+                // plant on the roof
+                let (x, y) = (ring[1] - ring[0], ring[3] - ring[0]);
+                let f = Frame { o: ring[0], dir: x.normalize(), right: y.normalize() };
+                let (lx, ly) = (x.length(), y.length());
+                let n = (lx.max(ly) / 25.0).ceil() as usize;
+                for i in 0..n {
+                    let k = (i as f64 + 0.4) / n as f64;
+                    let (s, t) = if lx > ly { (lx * k, ly * 0.55) } else { (lx * 0.45, ly * k) };
+                    put.cuboid(b, &f, (s - 2.0, s + 2.0), (t - 1.3, t + 1.3), (h - 0.6, h + 1.3), (shade(rgb(0.70, 0.71, 0.71), v), Skin::Sheet, 2.0));
+                }
+            }
+        }
+    }
+}
+
+/// One vehicle, floodlight or windsock, built from boxes. `i` picks its colour.
+fn prop(put: &Put, b: &mut Buf, p: &Prop, i: usize) {
+    let f = Frame { o: p.pos, dir: p.dir, right: DVec2::new(p.dir.y, -p.dir.x) };
+    let g = PAVE_H - 0.1;
+    let mut part = |s: (f64, f64), half: f64, h: (f64, f64), c: [f32; 4]| put.cuboid(b, &f, s, (-half, half), (g + h.0, g + h.1), (c, Skin::Plain, 1.0));
+    // each side paints its lorries its own way
+    let livery = match put.ap.ident.as_bytes().first() {
+        Some(b'B') => rgb(0.42, 0.45, 0.36),
+        Some(b'R') => rgb(0.27, 0.34, 0.22),
+        _ => rgb(0.80, 0.80, 0.78),
+    };
+    let (yellow, dark, glass, steel) = (rgb(0.86, 0.66, 0.12), rgb(0.07, 0.07, 0.07), rgb(0.10, 0.14, 0.18), rgb(0.62, 0.63, 0.64));
+    // axles: a dark block right across, seen as a wheel on each side
+    let axles: &[f64] = match p.kind.as_str() {
+        "fuel" => &[-3.8, -2.6, 3.4],
+        "truck" | "fire" => &[-2.9, -1.7, 2.6],
+        "bus" => &[-3.4, 3.4],
+        "car" | "van" => &[-1.4, 1.4],
+        "tug" | "loader" => &[-1.3, 1.3],
+        "stairs" => &[-2.0, 2.0],
+        "cart" | "power" => &[-0.8, 0.8],
+        _ => &[],
+    };
+    let half = match p.kind.as_str() {
+        "fuel" | "truck" | "fire" | "bus" => 1.25,
+        "stairs" => 1.0,
+        _ => 0.9,
+    };
+    for a in axles {
+        let r = if half > 1.1 { 0.5 } else { 0.33 };
+        part((a - r, a + r), half + 0.02, (0.0, r * 2.0), dark);
+    }
+    match p.kind.as_str() {
+        "fuel" => {
+            part((-5.0, 5.0), 1.1, (0.6, 0.95), dark);
+            part((3.0, 5.0), 1.2, (0.7, 2.7), livery);
+            part((3.6, 5.03), 1.1, (1.75, 2.45), glass);
+            part((-5.0, 2.7), 1.2, (1.05, 2.5), livery);
+            part((-4.9, 2.6), 0.8, (2.5, 2.85), livery);
+            part((-5.02, 2.72), 1.22, (1.65, 1.85), yellow);
+        }
+        "truck" => {
+            part((-4.0, 4.0), 1.1, (0.6, 0.95), dark);
+            part((2.0, 4.0), 1.2, (0.7, 2.5), livery);
+            part((2.6, 4.03), 1.1, (1.6, 2.25), glass);
+            part((-4.0, 1.8), 1.25, (1.0, 3.0), shade(livery, 0.8));
+        }
+        "fire" => {
+            let red = rgb(0.72, 0.09, 0.07);
+            part((-4.2, 4.2), 1.25, (0.6, 2.4), red);
+            part((2.4, 4.23), 1.15, (1.6, 2.3), glass);
+            part((-4.22, 4.22), 1.27, (1.05, 1.25), rgb(0.92, 0.92, 0.90));
+            part((-3.6, 1.8), 0.5, (2.4, 2.75), steel);
+            part((2.6, 3.0), 0.8, (2.4, 2.6), rgb(0.15, 0.30, 0.85));
+        }
+        "bus" => {
+            part((-5.5, 5.5), 1.25, (0.45, 2.9), rgb(0.88, 0.88, 0.86));
+            part((-5.3, 5.53), 1.27, (1.5, 2.4), glass);
+        }
+        "car" | "van" => {
+            const PAINT: [[f32; 3]; 6] = [[0.75, 0.76, 0.77], [0.12, 0.13, 0.15], [0.45, 0.08, 0.08], [0.13, 0.22, 0.42], [0.88, 0.88, 0.86], [0.38, 0.40, 0.41]];
+            let c = PAINT[i * 7 % 6];
+            let c = rgb(c[0], c[1], c[2]);
+            if p.kind == "car" {
+                part((-2.2, 2.2), 0.9, (0.3, 0.95), c);
+                part((-1.5, 0.9), 0.78, (0.95, 1.4), glass);
+                part((-1.2, 0.5), 0.76, (1.4, 1.45), c);
+            } else {
+                let c = if i % 2 == 0 { livery } else { rgb(0.88, 0.88, 0.86) };
+                part((-2.5, 2.5), 0.95, (0.35, 1.2), c);
+                part((-2.5, 1.7), 0.95, (1.2, 2.1), c);
+                part((0.6, 1.75), 0.97, (1.25, 1.85), glass);
+            }
+        }
+        "tug" => {
+            part((-1.9, 1.9), 0.95, (0.35, 1.05), yellow);
+            part((-0.9, 0.3), 0.7, (1.05, 1.2), dark);
+            part((-1.6, -0.9), 0.8, (1.05, 1.75), yellow);
+        }
+        "loader" => {
+            part((-2.1, 2.1), 0.85, (0.35, 0.95), livery);
+            part((-2.0, -0.9), 0.8, (0.95, 1.8), livery);
+            part((-0.6, 3.0), 0.35, (1.0, 1.2), steel);
+            part((0.4, 3.0), 0.18, (1.2, 1.5), rgb(0.85, 0.86, 0.84));
+        }
+        "power" => {
+            part((-1.3, 1.3), 0.85, (0.35, 1.55), yellow);
+            part((-1.32, -0.4), 0.87, (0.7, 1.3), dark);
+        }
+        "cart" => {
+            part((-1.6, 1.6), 0.8, (0.45, 0.6), steel);
+            part((-1.4, 1.3), 0.7, (0.6, 1.2), shade(livery, 0.9));
+        }
+        "stairs" => {
+            part((-2.8, 2.8), 0.95, (0.4, 0.7), yellow);
+            for k in 0..6 {
+                let s = -2.4 + k as f64 * 0.8;
+                part((s, s + 0.8), 0.7, (0.7, 1.0 + k as f64 * 0.45), steel);
+            }
+        }
+        "light" => {
+            part((-0.18, 0.18), 0.18, (-1.0, 18.0), steel);
+            part((-0.1, 0.5), 1.8, (17.4, 18.4), dark);
+            part((0.5, 0.56), 1.7, (17.5, 18.3), rgb(0.97, 0.96, 0.90));
+        }
+        "sock" => {
+            part((-0.08, 0.08), 0.08, (-1.0, 6.0), rgb(0.90, 0.90, 0.88));
+            for k in 0..5 {
+                let (s, r) = (0.1 + k as f64 * 0.7, 0.42 - k as f64 * 0.05);
+                let c = if k % 2 == 0 { rgb(0.90, 0.35, 0.05) } else { rgb(0.92, 0.92, 0.90) };
+                part((s, s + 0.7), r, (5.5 - r - k as f64 * 0.12, 5.5 + r - k as f64 * 0.12), c);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -860,13 +1155,14 @@ struct Meshes {
     white: Buf,
     yellow: Buf,
     buildings: Buf,
+    props: Buf,
     center: DVec3,
 }
 
 fn build(ap: &Airport) -> Meshes {
     let center = ap.ecef(DVec2::ZERO, ap.elev);
     let put = Put { ap, center };
-    let mut m = Meshes { asphalt: Buf::default(), concrete: Buf::default(), white: Buf::default(), yellow: Buf::default(), buildings: Buf::default(), center };
+    let mut m = Meshes { asphalt: Buf::default(), concrete: Buf::default(), white: Buf::default(), yellow: Buf::default(), buildings: Buf::default(), props: Buf::default(), center };
     let asphalt = rgb(0.23, 0.23, 0.24);
     let mut taxi = rgb(0.27, 0.27, 0.27);
     taxi[3] = 0.15; // a little rubber along taxiway centrelines (alpha is rubber to the pavement shader)
@@ -875,6 +1171,24 @@ fn build(ap: &Airport) -> Meshes {
 
     for a in &ap.aprons {
         put.poly(&mut m.concrete, a, APRON_H, rgb(0.50, 0.50, 0.48));
+    }
+    for y in &ap.yards {
+        put.poly(&mut m.asphalt, y, APRON_H - 0.03, rgb(0.30, 0.30, 0.30));
+    }
+    // the line that leads on to each stand from the taxiway, and a bar where the nose wheel stops
+    for st in &ap.stands {
+        let on = |w: &[DVec2]| {
+            let ab = w[1] - w[0];
+            w[0] + ab * ((st.pos - w[0]).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0)
+        };
+        let from = ap.taxiways.iter().flat_map(|t| t.pts.windows(2)).map(on).min_by(|a, b| a.distance(st.pos).total_cmp(&b.distance(st.pos)));
+        if let Some(from) = from.filter(|f| f.distance(st.pos) > 5.0) {
+            let d = (st.pos - from).normalize();
+            let r = DVec2::new(d.y, -d.x);
+            let h = TAXIWAY_H + PAINT_UP - 0.015;
+            put.band(&mut m.yellow, from, st.pos, 0.15, h, yellow);
+            put.band(&mut m.yellow, st.pos - r * 2.0, st.pos + r * 2.0, 0.2, h, yellow);
+        }
     }
     for (i, t) in ap.taxiways.iter().enumerate() {
         let hw = t.width * 0.5;
@@ -986,36 +1300,10 @@ fn build(ap: &Airport) -> Meshes {
     for (i, bd) in ap.buildings.iter().enumerate() {
         // a little variety between neighbours
         let v = 0.92 + 0.12 * (((i as u32).wrapping_mul(2_654_435_761) >> 24) as f32 / 255.0);
-        let (wall, roof) = match bd.kind {
-            Kind::Terminal => (rgb(0.80, 0.81, 0.82), rgb(0.62, 0.63, 0.64)),
-            Kind::Hangar => (rgb(0.72, 0.74, 0.76), rgb(0.58, 0.60, 0.62)),
-            Kind::Tower => (rgb(0.86, 0.86, 0.84), rgb(0.30, 0.34, 0.38)),
-            Kind::Shelter => (rgb(0.50, 0.51, 0.45), rgb(0.45, 0.47, 0.40)),
-            Kind::Bunker => (rgb(0.52, 0.51, 0.46), rgb(0.36, 0.42, 0.26)), // earth and grass on top
-            Kind::Depot => (rgb(0.66, 0.60, 0.52), rgb(0.50, 0.36, 0.30)),
-            Kind::Barracks => (rgb(0.74, 0.68, 0.58), rgb(0.48, 0.30, 0.25)),
-            Kind::Tank => (rgb(0.86, 0.86, 0.84), rgb(0.76, 0.77, 0.77)),
-            Kind::Radar => (rgb(0.60, 0.61, 0.62), rgb(0.93, 0.93, 0.92)),
-            Kind::Other => (rgb(0.70, 0.66, 0.60), rgb(0.42, 0.42, 0.42)),
-        };
-        let (wall, roof) = (shade(wall, v), shade(roof, v));
-        // how much of the height is upright wall, and how many flat pieces make the roof's curve (2 is a plain ridge)
-        let (upright, pieces) = match bd.kind {
-            Kind::Hangar => (0.62, 8),
-            Kind::Shelter | Kind::Bunker => (0.25, 8),
-            Kind::Depot | Kind::Barracks => (0.7, 2),
-            _ => (1.0, 0),
-        };
-        if pieces > 0 && bd.poly.ring.len() == 4 {
-            put.walls(&mut m.buildings, &bd.poly.ring, -1.5, bd.height * upright, wall);
-            put.vault(&mut m.buildings, &bd.poly.ring, bd.height * upright, bd.height, pieces, wall, roof);
-        } else if bd.kind == Kind::Radar {
-            put.walls(&mut m.buildings, &bd.poly.ring, -1.5, bd.height * 0.4, wall);
-            put.dome(&mut m.buildings, &bd.poly.ring, bd.height * 0.4, bd.height, roof);
-        } else {
-            put.walls(&mut m.buildings, &bd.poly.ring, -1.5, bd.height, wall);
-            put.poly(&mut m.buildings, &bd.poly, bd.height, roof);
-        }
+        building(&put, &mut m.buildings, bd, v);
+    }
+    for (i, p) in ap.props.iter().enumerate() {
+        prop(&put, &mut m.props, p, i);
     }
     m
 }
@@ -1049,7 +1337,6 @@ pub fn spawn(
     mut commands: Commands,
     airports: Res<Airports>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut mats: ResMut<Assets<StandardMaterial>>,
     mut paves: ResMut<Assets<PavementMaterial>>,
 ) {
     let surface = |rough: f32| StandardMaterial {
@@ -1062,7 +1349,7 @@ pub fn spawn(
     let asphalt = paves.add(pavement::material(surface(0.9), Finish::Asphalt));
     let concrete = paves.add(pavement::material(surface(0.85), Finish::Concrete));
     let paint = paves.add(pavement::material(surface(0.6), Finish::Paint));
-    let walls = mats.add(StandardMaterial { double_sided: true, ..surface(0.75) });
+    let walls = paves.add(pavement::material(StandardMaterial { double_sided: true, ..surface(0.8) }, Finish::Building));
     for ap in &airports.0.list {
         let m = build(ap);
         let center = m.center;
@@ -1071,6 +1358,7 @@ pub fn spawn(
         piece(&mut commands, &mut meshes, m.white, &paint, center, 12_000.0, false);
         piece(&mut commands, &mut meshes, m.yellow, &paint, center, 4_000.0, false);
         piece(&mut commands, &mut meshes, m.buildings, &walls, center, 50_000.0, true);
+        piece(&mut commands, &mut meshes, m.props, &walls, center, 5_000.0, true);
         info!(
             "airport {} ({}): {} runways, {} taxiways, {} aprons, {} buildings",
             ap.ident,

@@ -17,11 +17,13 @@ pub enum Finish {
     Asphalt,
     Concrete,
     Paint,
+    /// Walls, roofs, doors and windows (airports.rs `Skin`).
+    Building,
 }
 
 #[derive(ShaderType, Debug, Clone, Copy, Default)]
 pub struct PavementParams {
-    /// x: the finish (0 asphalt, 1 concrete, 2 paint); y: detail strength; z: concrete slab size (m).
+    /// x: the finish (0 asphalt, 1 concrete, 2 paint, 3 building); y: detail strength; z: concrete slab size (m).
     pub kind: Vec4,
 }
 
@@ -42,6 +44,7 @@ pub fn material(base: StandardMaterial, finish: Finish) -> PavementMaterial {
         Finish::Asphalt => 0.0,
         Finish::Concrete => 1.0,
         Finish::Paint => 2.0,
+        Finish::Building => 3.0,
     };
     ExtendedMaterial { base, extension: PavementExt { params: PavementParams { kind: Vec4::new(kind, 1.0, 7.5, 0.0) } } }
 }
