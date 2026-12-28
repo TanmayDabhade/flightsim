@@ -2,7 +2,7 @@
 //! horizon. Drag with the left mouse button to orbit freely, scroll to zoom, C to snap back behind the jet.
 
 use bevy::anti_alias::smaa::Smaa;
-use bevy::camera::{Exposure, RenderTarget};
+use bevy::camera::{Exposure, RenderTarget, ShadowLodOrigin};
 use bevy::image::{ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
@@ -113,6 +113,10 @@ fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         // bind (bevy_pbr panics without one); the menu's opaque backdrop hides it meanwhile (boot.rs)
         Camera { order: -1, ..default() },
         RenderTarget::Image(image.into()),
+        // Shadow maps measure draw distances (VisibilityRange) from this camera. Left to choose, Bevy takes the one that
+        // renders to the window: the interface's, which sits at the render origin, so the jet lost its shadow wherever
+        // it was more than its near model's 400 m from there.
+        ShadowLodOrigin,
         Projection::Perspective(PerspectiveProjection { fov: FOV_DEG.to_radians(), near: 0.3, far: 2.0e7, ..default() }),
         AtmosphereSettings { aerial_view_lut_max_distance: 1.5e5, ..default() },
         // ambient light and reflections from the sky: 128² keeps the jet's glossy panels and canopy reflecting a
