@@ -1,8 +1,8 @@
 # flightsim
 
-**Circuit** — a jet and light-aircraft flight game over a streamed, round Earth, with real San Francisco Bay
-Area airports, a tower to talk to, landing scores and multiplayer. The native game lives in `game/` (Rust +
-Bevy); the original browser version is in `src/` and `index.html`.
+**Circuit** — a jet and light-aircraft flight game over a 1,024 x 896 km open world with 22 airfields, a tower to
+talk to, landing scores and multiplayer. The native game lives in `game/` (Rust + Bevy); the original browser
+version is in `src/` and `index.html`.
 
 ## Run
 
@@ -14,21 +14,17 @@ cargo run --release
 The game opens on the menu: pick an aircraft, an airport and a start (parking, runway or approach), then Fly.
 The world loads behind a short loading screen.
 
-## Terrain and airports
+## The world
 
-Without tiles you fly over a flat placeholder globe with no airports. To build them (Python 3.10+, from the
-repo root; on Windows use `python`, elsewhere `python3`):
+The ground is made from two text maps that are compiled into the game, so there is nothing to download:
 
-```sh
-python -m pip install -r tools/tilegen/requirements.txt
-python tools/tilegen/tilegen.py download        # ~1 GB of source data into tools/tilegen/cache
-python tools/tilegen/tilegen.py global          # whole Earth, levels 0-5 (minutes)
-python tools/tilegen/tilegen.py bay --quick     # SF Bay Area to level 13: a fast first look
-python tools/tilegen/tilegen.py bay             # full detail incl. the SF core (hours; resumable)
-python tools/airports/airports.py               # airports.json for the areas built (add --no-osm for runways only)
-```
+- `game/assets/maps/world.txt` — the whole world, one character per 8 x 16 km
+- `game/assets/maps/strait.txt` — Meridian Strait in the middle, one character per 2 x 4 km
 
-Everything lands in `tiles/` (the game also honours `CIRCUIT_TILES=<dir>`).
+`~` deep sea, `-` shallows, `.` beach, `,` plains, `f` forest, `:` desert, `h` hills, `^` mountains. Edit a
+character and rebuild to change the land; coasts and hills are filled in with fixed-seed noise, so everyone gets the
+same ground. Airfields are listed in `game/src/bases.rs`, which also levels the ground and clears the approaches
+around each one. Ident letters: B blue, R red, N neutral.
 
 ## Multiplayer
 
@@ -42,10 +38,10 @@ UDP, so there is no lag on your own controls and the others are smoothed.
   circuit --host [port] [--name Maverick]   # host (default port 47800)
   circuit --join 192.168.1.20[:port]         # join
   circuit --server [port]                    # headless relay, no window (e.g. on a cloud VM)
-  circuit --bot 127.0.0.1 --bots 3           # test pilots circling the Bay, to try it alone
+  circuit --bot 127.0.0.1 --bots 3           # test pilots circling near Halden, to try it alone
   ```
 - **In flight:** others appear with name tags and on the radar (white above you, blue below). **Enter** or
-  **/** to chat, **F1-F4** for quick calls ("ready", "taking off at KSFO", "on final at KSFO", "good flight!"). After a crash, or while stopped on the ground, **Tab** cycles the camera through the other
+  **/** to chat, **F1-F4** for quick calls ("ready", "taking off at BHAL", "on final at BHAL", "good flight!"). After a crash, or while stopped on the ground, **Tab** cycles the camera through the other
   pilots.
 - Joining selects the airport nearest the pilots already flying, and each pilot gets their own stand, runway spot
   or place on the approach.

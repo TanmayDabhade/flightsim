@@ -1,12 +1,11 @@
-//! Real airports: runways from OurAirports and taxiways, aprons and buildings from OpenStreetMap, as written to
-//! `tiles/airports.json` by tools/airports/airports.py. This module loads them, flattens the terrain under and
-//! around the pavement (tile meshes and ground queries both go through `AirportSet::flatten`), answers "what
-//! pavement is under this point", and builds the 3-D meshes: asphalt, concrete, paint and extruded buildings.
+//! Airfields: runways, taxiways, aprons, stands and buildings, laid out by bases.rs. This module flattens the
+//! terrain under and around the pavement (tile meshes and ground queries both go through `AirportSet::flatten`),
+//! answers "what pavement is under this point", and builds the 3-D meshes: asphalt, concrete, paint and extruded
+//! buildings.
 //!
 //! Each airport works in its own flat metric frame around its reference point (x east, y north, metres).
 //! Meshes are converted back through latitude/longitude onto the ellipsoid, so long runways follow the curve.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use bevy::asset::RenderAssetUsages;
@@ -30,7 +29,7 @@ const PAINT_UP: f64 = 0.05;
 pub const PAVE_H: f64 = RUNWAY_H;
 /// Terrain within `PAD` of pavement or buildings is exactly at field elevation; beyond that it blends back to
 /// the real heights over `CUT_BLEND` where the field is cut into higher ground, and over the shorter
-/// `RAISE_BLEND` where it sits on an embankment (so the Bay isn't lifted far around SFO and Oakland).
+/// `RAISE_BLEND` where it sits on an embankment (so the sea isn't lifted far around coastal fields).
 const PAD: f64 = 20.0;
 const CUT_BLEND: f64 = 200.0;
 const RAISE_BLEND: f64 = 45.0;
@@ -39,8 +38,9 @@ const CELL: f64 = 64.0;
 /// Long edges are split so flat pieces follow the Earth's curve (a 3.6 km chord sags 25 cm).
 const MAX_PIECE: f64 = 100.0;
 
-/* ---------- file format ---------- */
+/* ---------- layout ---------- */
 
+#[cfg(test)]
 #[derive(Deserialize)]
 struct FileJson {
     format: u32,
@@ -48,64 +48,64 @@ struct FileJson {
 }
 
 #[derive(Deserialize)]
-struct AirportJson {
-    ident: String,
-    name: String,
-    lat: f64,
-    lon: f64,
-    elev: f64,
-    runways: Vec<RunwayJson>,
+pub struct AirportJson {
+    pub ident: String,
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub elev: f64,
+    pub runways: Vec<RunwayJson>,
     #[serde(default)]
-    taxiways: Vec<TaxiwayJson>,
+    pub taxiways: Vec<TaxiwayJson>,
     #[serde(default)]
-    aprons: Vec<PolyJson>,
+    pub aprons: Vec<PolyJson>,
     #[serde(default)]
-    buildings: Vec<BuildingJson>,
+    pub buildings: Vec<BuildingJson>,
     #[serde(default)]
-    stands: Vec<StandJson>,
+    pub stands: Vec<StandJson>,
 }
 
 #[derive(Deserialize)]
-struct StandJson {
+pub struct StandJson {
     #[serde(rename = "ref", default)]
-    id: String,
-    lat: f64,
-    lon: f64,
+    pub id: String,
+    pub lat: f64,
+    pub lon: f64,
 }
 
 #[derive(Deserialize)]
-struct RunwayJson {
-    width: f64,
-    ends: [EndJson; 2],
+pub struct RunwayJson {
+    pub width: f64,
+    pub ends: [EndJson; 2],
 }
 
 #[derive(Deserialize)]
-struct EndJson {
-    ident: String,
-    lat: f64,
-    lon: f64,
+pub struct EndJson {
+    pub ident: String,
+    pub lat: f64,
+    pub lon: f64,
     #[serde(default)]
-    disp: f64,
+    pub disp: f64,
 }
 
 #[derive(Deserialize)]
-struct TaxiwayJson {
-    width: f64,
-    pts: Vec<[f64; 2]>,
+pub struct TaxiwayJson {
+    pub width: f64,
+    pub pts: Vec<[f64; 2]>,
 }
 
 #[derive(Deserialize)]
-struct PolyJson {
-    pts: Vec<[f64; 2]>,
-    tris: Vec<u32>,
+pub struct PolyJson {
+    pub pts: Vec<[f64; 2]>,
+    pub tris: Vec<u32>,
 }
 
 #[derive(Deserialize)]
-struct BuildingJson {
-    kind: String,
-    height: f64,
-    pts: Vec<[f64; 2]>,
-    tris: Vec<u32>,
+pub struct BuildingJson {
+    pub kind: String,
+    pub height: f64,
+    pub pts: Vec<[f64; 2]>,
+    pub tris: Vec<u32>,
 }
 
 /* ---------- runtime model ---------- */
@@ -497,8 +497,8 @@ impl Airport {
         self.runways.iter().position(|r| r.contains(p))
     }
 
-    /// The default departure: the longest runway, from the end that takes off most nearly into the Bay
-    /// Area's prevailing westerly wind.
+    /// The default departure: the longest runway, from the end that takes off most nearly into the
+    /// prevailing westerly wind.
     pub fn departure_end(&self) -> Option<(usize, usize)> {
         let ri = (0..self.runways.len()).max_by(|&a, &b| self.runways[a].length.total_cmp(&self.runways[b].length))?;
         let r = &self.runways[ri];
@@ -536,17 +536,18 @@ impl Airport {
 }
 
 impl AirportSet {
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::parse(&bytes)
+    pub fn from_json(airports: Vec<AirportJson>) -> Self {
+        Self { list: airports.into_iter().map(Airport::from_json).filter(|a| !a.runways.is_empty()).collect() }
     }
 
+    /// Small airfields written out by hand, for tests.
+    #[cfg(test)]
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let f: FileJson = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if f.format != 1 {
             return Err(format!("airports file is format {}, expected 1", f.format));
         }
-        Ok(Self { list: f.airports.into_iter().map(Airport::from_json).filter(|a| !a.runways.is_empty()).collect() })
+        Ok(Self::from_json(f.airports))
     }
 
     /// Terrain height `h` at a point, levelled to field elevation under and around airports.

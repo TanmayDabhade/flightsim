@@ -17,12 +17,6 @@ pub struct Bounds {
 }
 
 impl Bounds {
-    pub fn from_array(b: [f64; 4]) -> Self {
-        Self { w: b[0], s: b[1], e: b[2], n: b[3] }
-    }
-    pub fn intersects(&self, o: &Bounds) -> bool {
-        self.w < o.e && self.e > o.w && self.s < o.n && self.n > o.s
-    }
     pub fn contains(&self, lat: f64, lon: f64) -> bool {
         lon >= self.w && lon <= self.e && lat >= self.s && lat <= self.n
     }
@@ -52,14 +46,6 @@ impl TileKey {
         let (z, x, y) = (self.z + 1, self.x * 2, self.y * 2);
         [TileKey::new(z, x, y), TileKey::new(z, x + 1, y), TileKey::new(z, x, y + 1), TileKey::new(z, x + 1, y + 1)]
     }
-    pub fn parent(self) -> Option<TileKey> {
-        (self.z > 0).then(|| TileKey::new(self.z - 1, self.x / 2, self.y / 2))
-    }
-    #[cfg(test)]
-    pub fn ancestor_at(self, z: u8) -> TileKey {
-        let d = self.z - z;
-        TileKey::new(z, self.x >> d, self.y >> d)
-    }
     pub fn containing(lat: f64, lon: f64, z: u8) -> TileKey {
         let s = 180.0 / (1u64 << z) as f64;
         let cols = 1u64 << (z + 1);
@@ -67,17 +53,6 @@ impl TileKey {
         let x = (((lon + 180.0) / s).floor().max(0.0) as u64).min(cols - 1);
         let y = (((90.0 - lat) / s).floor().max(0.0) as u64).min(rows - 1);
         TileKey::new(z, x as u32, y as u32)
-    }
-    pub fn path(self) -> String {
-        format!("{}/{}/{}", self.z, self.x, self.y)
-    }
-    /// Where this tile's rectangle sits inside an ancestor's, as (u0, v0, scale) in the ancestor's 0..1 space.
-    pub fn rect_in(self, ancestor: TileKey) -> (f64, f64, f64) {
-        let d = self.z - ancestor.z;
-        let scale = 1.0 / (1u64 << d) as f64;
-        let u0 = (self.x - (ancestor.x << d)) as f64 * scale;
-        let v0 = (self.y - (ancestor.y << d)) as f64 * scale;
-        (u0, v0, scale)
     }
 }
 
@@ -95,12 +70,10 @@ mod tests {
     fn containing_and_family() {
         let k = TileKey::containing(37.6189, -122.375, 15);
         assert!(k.bounds().contains(37.6189, -122.375));
-        for c in k.children() {
-            assert_eq!(c.parent(), Some(k));
-        }
-        assert_eq!(k.ancestor_at(5), TileKey::containing(37.6189, -122.375, 5));
-        let (u0, v0, s) = k.children()[3].rect_in(k);
-        assert_eq!((u0, v0, s), (0.5, 0.5, 0.5));
+        let kids = k.children();
+        assert!(kids.iter().all(|c| c.z == 16 && k.bounds().contains(c.center().0, c.center().1)));
+        assert_eq!(kids.iter().filter(|c| c.bounds().contains(37.6189, -122.375)).count(), 1);
+        assert!(kids.contains(&TileKey::containing(37.6189, -122.375, 16)));
     }
 
     #[test]

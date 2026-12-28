@@ -1,4 +1,4 @@
-//! Start menu and result card, ported from index.html / game.js: pick an aircraft, one of the real airports (with
+//! Start menu and result card, ported from index.html / game.js: pick an aircraft, one of the bases (with
 //! a diagram drawn from the same data the physics uses), a start position, the stick sensitivity, then fly. The card
 //! comes up after a crash with "fly again" and "change airport".
 
@@ -78,7 +78,7 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, airports: Res<Airports>, mut
                 .with_children(|h| {
                     h.spawn(text("Circuit", f.bold(64.0), INK));
                     h.spawn(text(
-                        "Choose an aircraft and a starting airport in the San Francisco Bay Area. Take off, climb above 300 ft, then land on any runway.",
+                        "Choose an aircraft and a base. Take off, climb above 300 ft, then land on any runway.",
                         f.medium(18.0),
                         INK,
                     ));
@@ -318,23 +318,6 @@ fn sync(
                 }
             }
         }
-    }
-    if set.list.is_empty() {
-        // no tiles/airports.json (the tiles folder isn't in git): say how to get them instead of a dead menu
-        for (mut t, mut c, which) in &mut texts {
-            let v = match which {
-                MenuText::Name => "No airports found".to_string(),
-                MenuText::Info => "Copy the tiles folder from a machine that has it into the repo root, or build it: python tools/tilegen/tilegen.py download, then global and bay --quick, then python tools/airports/airports.py.".to_string(),
-                _ => continue,
-            };
-            if t.0 != v {
-                t.0 = v;
-            }
-            if c.0 != WARN {
-                c.0 = WARN;
-            }
-        }
-        return;
     }
     let ap = &set.list[game.sel];
     for (mut t, mut c, which) in &mut texts {

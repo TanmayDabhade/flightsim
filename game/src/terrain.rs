@@ -1,4 +1,4 @@
-//! Terrain material: the tile's aerial image as base colour, CC0 detail textures blended in near the camera
+//! Terrain material: the tile's colour picture as base colour, CC0 detail textures blended in near the camera
 //! (ground on gentle slopes, rock on steep ones), and a water surface wherever the tile's water mask says so.
 //! Water ripples come from a generated, mipmapped normal map sampled at three scales, so they filter cleanly
 //! with distance instead of aliasing into moiré the way analytic waves do.
@@ -10,14 +10,10 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat};
 use bevy::shader::ShaderRef;
 
-use crate::tiles::key::TileKey;
-
 pub type TerrainMaterial = ExtendedMaterial<StandardMaterial, TerrainExt>;
 
 #[derive(ShaderType, Debug, Clone, Copy, Default)]
 pub struct TerrainParams {
-    /// Where this tile sits in the water mask it uses: (u0, v0, scale, scale).
-    pub water_rect: Vec4,
     /// x: detail strength, y/z: distance (m) where detail starts and finishes fading out.
     pub detail: Vec4,
     /// x/y: mean luminance of the ground and rock detail textures (so they modulate around 1).
@@ -163,14 +159,6 @@ pub fn water_image(water: &[u8], m: usize) -> Image {
     image_with_mips(water.to_vec(), m as u32, m as u32, TextureFormat::R8Unorm, 1, false)
 }
 
-/// Stand-in imagery when no tiles exist: land-ish colours, tinted by level so the LOD is visible.
-pub fn placeholder_image(k: TileKey) -> Image {
-    let shade = if (k.x + k.y) % 2 == 0 { 0 } else { 14 };
-    let tint = (k.z as u32 * 23 % 40) as u8;
-    let px = [70 + tint + shade, 96 + shade, 58 + tint / 2, 255];
-    color_image(px.repeat(4), 2, 2, false)
-}
-
 fn load_rgba(name: &str) -> Option<(Vec<u8>, u32, u32)> {
     let p = format!("{}/assets/textures/{name}", env!("CARGO_MANIFEST_DIR"));
     let bytes = std::fs::read(&p).ok()?;
@@ -216,7 +204,6 @@ fn load_detail(images: &mut Assets<Image>) -> DetailTextures {
         rock_normal,
         water_normal,
         params: TerrainParams {
-            water_rect: Vec4::new(0.0, 0.0, 1.0, 1.0),
             detail: Vec4::new(0.85, 150.0, 2500.0, 0.0),
             means: Vec4::new(g_mean, r_mean, 0.0, 0.0),
             scales: Vec4::new(4.0, 32.0, 8.0, 0.0),

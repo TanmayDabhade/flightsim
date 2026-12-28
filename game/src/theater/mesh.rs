@@ -1,11 +1,9 @@
-//! Turns a tile's height grid into mesh data: a GRID x GRID vertex sheet on the ellipsoid, in ECEF axes relative
-//! to the tile's centre, plus a skirt hanging from each edge to hide cracks against coarser neighbours.
+//! Turns the ground heights over a tile into mesh data: a GRID x GRID vertex sheet on the ellipsoid, in ECEF axes
+//! relative to the tile's centre, plus a skirt hanging from each edge to hide cracks against coarser neighbours.
 
 use bevy::math::DVec3;
 
-use super::format::Dem;
 use super::key::TileKey;
-use crate::airports::AirportSet;
 use crate::geo;
 
 pub const GRID: usize = 65;
@@ -19,27 +17,37 @@ pub struct TileMeshData {
     pub normals: Vec<[f32; 3]>,
     pub uv0: Vec<[f32; 2]>,
     pub uv1: Vec<[f32; 2]>,
-    pub indices: Vec<u32>,
+    pub indices: Vec<u16>,
     pub center: DVec3,
     pub radius: f64,
-    pub min_h: f32,
-    pub max_h: f32,
+    /// 0 flat .. 1 vertical at each grid vertex.
+    slopes: Vec<f32>,
 }
 
-/// Heights for `key` come from `dem`, which belongs to `dem_key` (the tile itself or an ancestor), levelled
-/// around airports.
-pub fn build(key: TileKey, dem: &Dem, dem_key: TileKey, airports: &AirportSet) -> TileMeshData {
+impl TileMeshData {
+    /// Ground steepness (0 flat .. 1 vertical) near a point in the tile's 0..1 space (v down from the north).
+    pub fn slope(&self, u: f64, v: f64) -> f64 {
+        let at = |t: f64| ((t * (GRID - 1) as f64).round() as usize).min(GRID - 1);
+        self.slopes[at(v) * GRID + at(u)] as f64
+    }
+}
+
+/// `height` gives the ground height (m) at a latitude and longitude.
+pub fn build(key: TileKey, height: impl Fn(f64, f64) -> f64) -> TileMeshData {
     let b = key.bounds();
-    let (du0, dv0, ds) = key.rect_in(dem_key);
     let (clat, clon) = key.center();
     let center = geo::to_ecef(clat, clon, 0.0);
     let size = key.size_deg();
     let step = size / (GRID - 1) as f64;
-    // heights anywhere, in this tile's 0..1 space (may reach outside it for normals; the DEM clamps)
-    let h_at = |u: f64, v: f64| {
-        let h = dem.sample(du0 + u * ds, dv0 + v * ds) as f64;
-        airports.flatten(b.n - v * size, b.w + u * size, h)
-    };
+    // heights on the grid plus one row all round it, for normals that match the neighbouring tiles'
+    const P: usize = GRID + 2;
+    let mut h = Vec::with_capacity(P * P);
+    for j in 0..P {
+        for i in 0..P {
+            h.push(height((b.n - (j as f64 - 1.0) * step).clamp(-90.0, 90.0), b.w + (i as f64 - 1.0) * step));
+        }
+    }
+    let h_at = |i: usize, j: usize| h[j * P + i]; // in padded indices
 
     let anchor_x = ((clon * geo::metres_per_deg(clat).0) / DETAIL_PERIOD).floor() * DETAIL_PERIOD;
     let anchor_y = ((clat * M_PER_DEG_LAT) / DETAIL_PERIOD).floor() * DETAIL_PERIOD;
@@ -53,10 +61,8 @@ pub fn build(key: TileKey, dem: &Dem, dem_key: TileKey, airports: &AirportSet) -
         indices: Vec::with_capacity((GRID - 1) * (GRID - 1) * 6 + 4 * (GRID - 1) * 6),
         center,
         radius: 0.0,
-        min_h: f32::MAX,
-        max_h: f32::MIN,
+        slopes: Vec::with_capacity(n_main),
     };
-    let mut heights = vec![0.0f64; n_main];
 
     for j in 0..GRID {
         let v = j as f64 / (GRID - 1) as f64;
@@ -65,19 +71,14 @@ pub fn build(key: TileKey, dem: &Dem, dem_key: TileKey, airports: &AirportSet) -
         for i in 0..GRID {
             let u = i as f64 / (GRID - 1) as f64;
             let lon = b.w + i as f64 * step;
-            let h = h_at(u, v);
-            heights[j * GRID + i] = h;
-            out.min_h = out.min_h.min(h as f32);
-            out.max_h = out.max_h.max(h as f32);
+            let h = h_at(i + 1, j + 1);
 
-            // normal from the height gradient (central differences, one-sided at the DEM's edge)
-            let d = 1.0 / (GRID - 1) as f64;
-            let (ua, ub) = (u - d, u + d);
-            let (va, vb) = (v - d, v + d);
-            let dx = (h_at(ub, v) - h_at(ua, v)) / ((ub - ua) * size * m_lon).max(1e-6);
-            let dy = (h_at(u, va) - h_at(u, vb)) / ((vb - va) * size * m_lat).max(1e-6); // +y is north
+            // normal from the height gradient, by central differences
+            let dx = (h_at(i + 2, j + 1) - h_at(i, j + 1)) / (2.0 * step * m_lon).max(1e-6);
+            let dy = (h_at(i + 1, j) - h_at(i + 1, j + 2)) / (2.0 * step * m_lat).max(1e-6); // +y is north
             let (e, n, up) = geo::enu(lat, lon);
             let nrm = (up - e * dx - n * dy).normalize();
+            out.slopes.push((1.0 - nrm.dot(up)) as f32);
 
             let p = geo::to_ecef(lat, lon, h) - center;
             out.radius = out.radius.max(p.length());
@@ -90,10 +91,10 @@ pub fn build(key: TileKey, dem: &Dem, dem_key: TileKey, airports: &AirportSet) -
         }
     }
 
-    for j in 0..GRID as u32 - 1 {
-        for i in 0..GRID as u32 - 1 {
-            let a = j * GRID as u32 + i;
-            let (bb, c, dd) = (a + GRID as u32, a + 1, a + GRID as u32 + 1);
+    for j in 0..GRID as u16 - 1 {
+        for i in 0..GRID as u16 - 1 {
+            let a = j * GRID as u16 + i;
+            let (bb, c, dd) = (a + GRID as u16, a + 1, a + GRID as u16 + 1);
             out.indices.extend_from_slice(&[a, bb, c, c, bb, dd]);
         }
     }
@@ -108,19 +109,19 @@ pub fn build(key: TileKey, dem: &Dem, dem_key: TileKey, airports: &AirportSet) -
         (0..GRID).rev().map(|j| j * GRID).collect(),          // west
     ];
     for edge in edges {
-        let base = out.positions.len() as u32;
+        let base = out.positions.len() as u16;
         for &k in &edge {
             let (i, j) = (k % GRID, k / GRID);
             let lat = b.n - j as f64 * step;
             let lon = b.w + i as f64 * step;
-            let p = geo::to_ecef(lat, lon, heights[k] - depth) - center;
+            let p = geo::to_ecef(lat, lon, h_at(i + 1, j + 1) - depth) - center;
             out.positions.push(p.as_vec3().to_array());
             out.normals.push(out.normals[k]);
             out.uv0.push(out.uv0[k]);
             out.uv1.push(out.uv1[k]);
         }
-        for s in 0..edge.len() as u32 - 1 {
-            let (t0, t1) = (edge[s as usize] as u32, edge[s as usize + 1] as u32);
+        for s in 0..edge.len() as u16 - 1 {
+            let (t0, t1) = (edge[s as usize] as u16, edge[s as usize + 1] as u16);
             let (b0, b1) = (base + s, base + s + 1);
             out.indices.extend_from_slice(&[t0, b0, t1, t1, b0, b1]);
         }
@@ -135,7 +136,7 @@ mod tests {
     #[test]
     fn flat_tile_sits_on_the_ellipsoid() {
         let k = TileKey::containing(37.62, -122.38, 12);
-        let m = build(k, &Dem::flat(0.0, 0), k.ancestor_at(0), &AirportSet::default());
+        let m = build(k, |_, _| 0.0);
         assert_eq!(m.positions.len(), GRID * GRID + 4 * GRID);
         let b = k.bounds();
         let nw = DVec3::from(m.positions[0].map(|v| v as f64)) + m.center;
@@ -144,6 +145,7 @@ mod tests {
         // flat ground: normals point straight up
         let (_, _, up) = geo::enu(b.n, b.w);
         assert!(DVec3::from(m.normals[0].map(|v| v as f64)).dot(up) > 0.9999);
+        assert!(m.slope(0.5, 0.5) < 1e-6);
         assert!(m.indices.iter().all(|&i| (i as usize) < m.positions.len()));
     }
 
@@ -151,8 +153,7 @@ mod tests {
     fn neighbours_share_edges_and_detail_coords() {
         let a = TileKey::containing(37.62, -122.38, 14);
         let b = TileKey::new(a.z, a.x + 1, a.y);
-        let dem = Dem::flat(10.0, 0);
-        let (ma, mb) = (build(a, &dem, a, &AirportSet::default()), build(b, &dem, b, &AirportSet::default()));
+        let (ma, mb) = (build(a, |lat, _| lat * 10.0), build(b, |lat, _| lat * 10.0));
         for j in 0..GRID {
             let pa = DVec3::from(ma.positions[j * GRID + GRID - 1].map(|v| v as f64)) + ma.center;
             let pb = DVec3::from(mb.positions[j * GRID].map(|v| v as f64)) + mb.center;

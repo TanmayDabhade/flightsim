@@ -20,7 +20,7 @@ use crate::craft::Anim;
 use crate::game::{self, Game, Screen};
 use crate::origin::Frame;
 use crate::sim::Sim;
-use crate::tiles::TileCache;
+use crate::theater::Ground;
 
 const RATE: u32 = 44_100;
 
@@ -375,9 +375,9 @@ fn setup(mut commands: Commands, mut synths: ResMut<Assets<EngineSound>>, assets
     });
 }
 
-fn play(mut commands: Commands, game: Res<Game>, sim: Res<Sim>, cache: Res<TileCache>, feed: Res<Feed>, clips: Res<Clips>, mut last: Local<Option<Snap>>) {
+fn play(mut commands: Commands, game: Res<Game>, sim: Res<Sim>, ground: Res<Ground>, feed: Res<Feed>, clips: Res<Clips>, mut last: Local<Option<Snap>>) {
     let flying = game.screen == Screen::Flying;
-    let (_, word) = game::warning(&game, &sim, &cache);
+    let (_, word) = game::warning(&game, &sim, &ground);
     feed.0.store(Mix::of(&sim, flying && !game.muted && !sim.crashed, word));
 
     let now = Snap::of(&game, &sim);

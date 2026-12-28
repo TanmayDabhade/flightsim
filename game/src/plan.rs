@@ -97,10 +97,12 @@ pub fn build_to(
     let name = d.runways[rw].ends[end].ident.clone();
     let tag = format!("RW{name}");
     let glide = GLIDE_DEG.to_radians().tan();
+    // level at 3000 ft, or as high as a mountain field needs to meet the glide path from below
+    let level = |elev: f64, above: f64| ((elev + above) * FT / 100.0).ceil().max(30.0) * 100.0;
     let (ia, io) = on_centreline(d, rw, end, IAF_D);
     let (fa, fo) = on_centreline(d, rw, end, FAF_D);
     let (ra, ro) = on_centreline(d, rw, end, AIM);
-    wps.push(Waypoint { id: "IAF".into(), name: format!("{tag} initial approach"), lat: ia, lon: io, alt_ft: 3000.0, kind: WpKind::Iaf });
+    wps.push(Waypoint { id: "IAF".into(), name: format!("{tag} initial approach"), lat: ia, lon: io, alt_ft: level(d.elev, IAF_D * glide), kind: WpKind::Iaf });
     wps.push(Waypoint {
         id: "FAF".into(),
         name: format!("{tag} final approach fix"),

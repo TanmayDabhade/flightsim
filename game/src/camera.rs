@@ -18,7 +18,7 @@ use crate::craft::{Player, Pose};
 use crate::geo;
 use crate::origin::{Focus, Frame, RenderOrigin};
 use crate::sim::Sim;
-use crate::tiles::TileCache;
+use crate::theater::Ground;
 use crate::ui::PointerOverUi;
 
 const FOV_DEG: f32 = 60.0;
@@ -173,7 +173,7 @@ fn follow(
     poses: Query<&Pose>,
     spectate: Res<Spectate>,
     sim: Res<Sim>,
-    cache: Res<TileCache>,
+    ground: Res<Ground>,
     time: Res<Time>,
     mut chase: ResMut<Chase>,
     mut view: ResMut<CameraView>,
@@ -234,7 +234,7 @@ fn follow(
     };
     let mut cam = pose.pos + to_ecef * off;
     let cg = geo::from_ecef(cam);
-    let floor = cache.ground_height(cg.lat, cg.lon).unwrap_or(0.0).max(0.0) + 1.8;
+    let floor = ground.height(cg.lat, cg.lon) + 1.8;
     if cg.h < floor {
         cam = geo::to_ecef(cg.lat, cg.lon, floor);
     }

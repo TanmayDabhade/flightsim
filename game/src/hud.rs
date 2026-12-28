@@ -19,7 +19,7 @@ use crate::input::Controls;
 use crate::origin::Frame;
 use crate::sim::Sim;
 use crate::taxi::TaxiRoute;
-use crate::tiles::{TileCache, TileSource};
+use crate::theater::Ground;
 use crate::ui::{self, glass, text, Fonts, AMBER, DIM, INK, OK, SKY, WARN};
 
 const RADAR_PX: usize = 320;
@@ -92,12 +92,8 @@ impl Plugin for HudPlugin {
     }
 }
 
-fn load_basemap(mut commands: Commands, source: Res<TileSource>) {
-    let map = match (&source.root, source.manifest.areas.first()) {
-        (Some(root), Some(area)) => Basemap::load(root, area.bounds, 9),
-        _ => Basemap::empty(),
-    };
-    commands.insert_resource(map);
+fn load_basemap(mut commands: Commands, ground: Res<Ground>) {
+    commands.insert_resource(Basemap::start(ground.map()));
 }
 
 fn spawn(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMut<Assets<Image>>) {
@@ -234,7 +230,7 @@ fn texts(
     game: Res<Game>,
     sim: Res<Sim>,
     airports: Res<Airports>,
-    cache: Res<TileCache>,
+    ground: Res<Ground>,
     controls: Res<Controls>,
     diag: Res<DiagnosticsStore>,
     rs: Option<Res<RenderScale>>,
@@ -247,7 +243,7 @@ fn texts(
     let s = &sim.fs;
     let g = sim.geo();
     let agl = sim.agl().max(0.0);
-    let (warn, _) = game::warning(&game, &sim, &cache);
+    let (warn, _) = game::warning(&game, &sim, &ground);
     let hdg = {
         let h = sim.heading_deg().round() as i32 % 360;
         if h == 0 { 360 } else { h }
@@ -321,7 +317,7 @@ fn texts(
 fn layout(
     game: Res<Game>,
     sim: Res<Sim>,
-    cache: Res<TileCache>,
+    ground: Res<Ground>,
     mut root: Query<&mut Visibility, With<HudRoot>>,
     mut keys: Query<&mut Visibility, (With<KeysBox>, Without<HudRoot>)>,
     mut warn: Query<&mut Visibility, (With<WarnBox>, Without<HudRoot>, Without<KeysBox>)>,
@@ -338,7 +334,7 @@ fn layout(
     for mut v in &mut keys {
         v.set_if_neq(vis(game.show_keys && !game.efb_open));
     }
-    let (w, _) = game::warning(&game, &sim, &cache);
+    let (w, _) = game::warning(&game, &sim, &ground);
     for mut v in &mut warn {
         v.set_if_neq(vis(!w.is_empty()));
     }
@@ -367,7 +363,7 @@ fn layout(
     }
 }
 
-/// Redraw the heading-up radar a few times a second: aerial basemap, runways and taxiways, the taxi route on
+/// Redraw the heading-up radar a few times a second: basemap, runways and taxiways, the taxi route on
 /// the ground, the flight plan in the air, a pointer to the nearest field, and the jet.
 #[allow(clippy::too_many_arguments)]
 fn radar(

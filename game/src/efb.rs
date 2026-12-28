@@ -1,5 +1,5 @@
 //! Electronic flight bag, ported from src/efb.js: a tablet in the bottom-left corner (B), with the flight plan
-//! and a destination picker, a north-up moving map over aerial imagery, the airport diagram and data, and the
+//! and a destination picker, a north-up moving map, the airport diagram and data, and the
 //! radio log with a contact button. It never takes the keyboard, so the flight controls keep working.
 
 use bevy::math::{DVec2, Vec2};
@@ -19,7 +19,7 @@ const W: f32 = 600.0;
 const H: f32 = 440.0;
 const MAP: (usize, usize) = (572, 330);
 const APT: (usize, usize) = (260, 170);
-const RANGES: [f64; 5] = [3.0, 6.0, 12.0, 25.0, 50.0];
+const RANGES: [f64; 7] = [3.0, 6.0, 12.0, 25.0, 50.0, 100.0, 200.0];
 const NM: f64 = 1852.0;
 const LEGS: usize = 5;
 const LOG: usize = 9;
