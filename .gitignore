@@ -5,3 +5,7 @@ src-tauri/gen/schemas
 .DS_Store
 game/target
 __pycache__
+.pytest_cache
+tools/airports/cache/
+
+debugging-screenshots
