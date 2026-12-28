@@ -18,7 +18,7 @@ use crate::origin::Frame;
 use crate::plan::{self, Plan};
 use crate::sim::{surface, Sim, SimEvent, Surface, Under};
 use crate::taxi::{TaxiGraphs, TaxiRoute};
-use crate::tiles::TileCache;
+use crate::theater::{map, Ground};
 
 pub const CALLSIGN: &str = "Circuit 1";
 /// T on final: this far before the aiming point, on the glide slope, at the aircraft's approach speed.
@@ -331,9 +331,10 @@ impl Plugin for GamePlugin {
     }
 }
 
-/// Before the airports load: the old open-water spawn over the Bay (the menu covers it).
+/// Before a start is chosen: high over the strait (the menu covers it).
 pub fn default_start() -> Sim {
-    Sim::airborne(&aircraft::F18, 37.585, -122.215, 1500.0, 315.0, 160.0, 0.03, 0.03, 0.3)
+    let (lat, lon) = map::geo_of(500.0, 440.0);
+    Sim::airborne(&aircraft::F18, lat, lon, 1500.0, 315.0, 160.0, 0.03, 0.03, 0.3)
 }
 
 /// Airports in menu order: the airline fields first, then by name.
@@ -350,7 +351,7 @@ pub fn menu_order(airports: &AirportSet) -> Vec<usize> {
 
 fn setup(mut game: ResMut<Game>, airports: Res<Airports>, mut ctx: StartCtx) {
     let set = &airports.0;
-    game.sel = set.list.iter().position(|a| a.ident == "KSFO").unwrap_or(0);
+    game.sel = set.list.iter().position(|a| a.ident == "BHAL").unwrap_or(0);
     if !set.list.is_empty() {
         reset(&mut game, set, &mut ctx);
     }
@@ -362,7 +363,7 @@ pub struct StartCtx<'w> {
     pub sim: ResMut<'w, Sim>,
     pub graphs: ResMut<'w, TaxiGraphs>,
     pub route: ResMut<'w, TaxiRoute>,
-    pub cache: Res<'w, TileCache>,
+    pub ground: Res<'w, Ground>,
     pub airports: Res<'w, Airports>,
 }
 
@@ -435,7 +436,7 @@ pub fn reset(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
             sim.fs.gear = true;
             sim.fs.gear_pos = 1.0;
             flight::snap_flaps(&mut sim.fs, ac.flaps.settings.len() - 1);
-            sim.surf = surface(&ctx.cache, set, lat, lon);
+            sim.surf = surface(&ctx.ground, set, lat, lon);
             *ctx.sim = sim;
             game.atc = Atc::Airborne;
         }
@@ -481,7 +482,7 @@ fn ground(set: &AirportSet, i: usize) -> String {
 /// "San Francisco International Airport" -> "San Francisco".
 pub fn short_name(name: &str) -> String {
     let mut s = name.to_string();
-    for cut in [" International Airport", " Municipal Airport", " Executive Airport", " Regional Airport", " Federal Airfield", " Air Force Base", " County Airport", " Airport", " Field"] {
+    for cut in [" International Airport", " Municipal Airport", " Executive Airport", " Regional Airport", " Federal Airfield", " Air Force Base", " Naval Air Station", " Air Base", " Strip", " County Airport", " Airport", " Field"] {
         if let Some(i) = s.find(cut) {
             s.truncate(i);
             break;
@@ -691,16 +692,12 @@ pub fn start_flight(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
 /// Fly from the menu: straight away once the world is loaded, otherwise via the loading screen (the loader in
 /// boot.rs calls `start_flight` when the ground under the start is in).
 pub fn fly(game: &mut Game, set: &AirportSet, ctx: &mut StartCtx) {
-    if set.list.is_empty() {
-        game.notice("No airports yet: run tools/airports/airports.py after making the terrain tiles");
-        return;
-    }
     match game.world {
         World::Ready => {
             // the terrain there isn't loaded in detail yet: via the loading screen again
             reset(game, set, ctx);
             let g = ctx.sim.geo();
-            if ctx.cache.detail_at(g.lat, g.lon).unwrap_or(0) >= 10 {
+            if ctx.ground.sharp_at(g.lat, g.lon) {
                 start_flight(game, set, ctx);
             } else {
                 game.world = World::Loading(None);
@@ -1092,7 +1089,7 @@ pub fn guidance(game: &Game, set: &AirportSet, sim: &Sim) -> String {
 }
 
 /// The red warning strip and the HUD's flashing word, ported from updateHUD().
-pub fn warning(game: &Game, sim: &Sim, cache: &TileCache) -> (String, &'static str) {
+pub fn warning(game: &Game, sim: &Sim, ground: &Ground) -> (String, &'static str) {
     if game.screen != Screen::Flying || sim.crashed {
         return (String::new(), "");
     }
@@ -1103,7 +1100,7 @@ pub fn warning(game: &Game, sim: &Sim, cache: &TileCache) -> (String, &'static s
         let g = sim.geo();
         let v = sim.v_local();
         let ahead = geo::add_en(g.lat, g.lon, DVec2::new(v.x, -v.z) * 6.0);
-        let terr = cache.ground_height(ahead.0, ahead.1).unwrap_or(0.0);
+        let terr = ground.height(ahead.0, ahead.1);
         let flap = &ac.flaps.settings[s.flap_sel.min(ac.flaps.settings.len() - 1)];
         let over_g = ac.limits.g_max - if ac.class == Class::Jet { 0.5 } else { 0.0 };
         let w: Option<(String, &'static str)> = if s.alpha > flight::stall_alpha(s) * 0.92 || s.speed < flight::stall_speed(s) * 1.05 {
@@ -1175,6 +1172,7 @@ mod tests {
     #[test]
     fn short_names() {
         assert_eq!(short_name("San Francisco International Airport"), "San Francisco");
+        assert_eq!(short_name("Sterling Naval Air Station"), "Sterling");
         assert_eq!(short_name("Marin County Airport - Gnoss Field"), "Marin");
         assert_eq!(short_name("Travis Air Force Base"), "Travis");
         assert_eq!(short_name("Buchanan Field"), "Buchanan");

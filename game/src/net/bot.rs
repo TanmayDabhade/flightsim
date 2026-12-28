@@ -1,5 +1,5 @@
 //! `circuit --bot <server> [--bots N]`: test pilots with no window. Each joins like a player and flies a wide
-//! level circle over San Francisco Bay, so multiplayer can be tried with one machine and one person.
+//! level circle beside Halden, so multiplayer can be tried with one machine and one person.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
@@ -11,9 +11,10 @@ use crate::aircraft;
 use crate::craft::Anim;
 use crate::geo;
 use crate::sim::Sim;
+use crate::theater::map::geo_of;
 
-/// The circle: over the Bay east of SFO, 2.5 km radius, 600 m up, at 110 m/s.
-const CENTRE: (f64, f64) = (37.60, -122.33);
+/// The circle: its middle in map km (6 km east of Halden), 2.5 km radius, 600 m up, at 110 m/s.
+const CENTRE_KM: (f64, f64) = (446.0, 414.0);
 const RADIUS: f64 = 2500.0;
 const ALT: f64 = 600.0;
 const SPEED: f64 = 110.0;
@@ -23,7 +24,8 @@ pub fn bot_state(i: usize, n: usize, t: f64) -> Snap {
     let ac = aircraft::ALL[i % aircraft::ALL.len()];
     let w = SPEED / RADIUS;
     let th = w * t + std::f64::consts::TAU * i as f64 / n.max(1) as f64;
-    let (lat, lon) = geo::add_en(CENTRE.0, CENTRE.1, DVec2::new(th.sin(), th.cos()) * RADIUS);
+    let centre = geo_of(CENTRE_KM.0, CENTRE_KM.1);
+    let (lat, lon) = geo::add_en(centre.0, centre.1, DVec2::new(th.sin(), th.cos()) * RADIUS);
     let hdg = (th.to_degrees() + 90.0).rem_euclid(360.0);
     let alt = ALT + 60.0 * i as f64; // stacked, so they never meet
     let mut sim = Sim::airborne(ac, lat, lon, alt, hdg, SPEED, 0.05, 0.0, 0.7);
@@ -92,11 +94,12 @@ mod tests {
 
     #[test]
     fn bots_fly_a_level_circle_at_their_own_heights() {
+        let centre = geo_of(CENTRE_KM.0, CENTRE_KM.1);
         for i in 0..3 {
             for t in [0.0, 10.0, 77.0] {
                 let s = bot_state(i, 3, t);
                 let g = geo::from_ecef(s.pos);
-                let d = geo::offset_en(CENTRE.0, CENTRE.1, g.lat, g.lon).length();
+                let d = geo::offset_en(centre.0, centre.1, g.lat, g.lon).length();
                 assert!((d - RADIUS).abs() < 5.0, "{d}");
                 assert!((g.h - (ALT + 60.0 * i as f64)).abs() < 1.0);
                 assert!((s.vel.length() - SPEED).abs() < 1.0);

@@ -2,8 +2,9 @@
 //! like the Hornet and the light aircraft. The detailed copy is drawn up close and the light one further out.
 //!
 //! The asset is rigged: every moving part hangs from a named joint whose rest rotation is the identity, in the
-//! file's own axes (glTF: nose toward -X, up +Y, left wing toward +Z). The wing and tail surfaces hinge about Z,
-//! the rudder about Y, and the gear's joints turn from rest (down) to the end pose of the file's `Gear_Retract`
+//! file's own axes (glTF: nose toward -X, up +Y, left wing toward +Z). The joints of the wing and tail surfaces sit
+//! near the middle of their parts, not on the hinges, and the leading edge and the rudder's hinge are swept, so we
+//! turn those parts about hinge lines measured from the mesh (`hinge_line`). The gear's joints turn from rest (down) to the end pose of the file's `Gear_Retract`
 //! clip (up). We set those rotations from the aircraft's `Anim` each frame instead of playing the clips, which
 //! key every joint and would fight each other. The exhaust flame is ours, shared with the Hornet's look.
 
@@ -63,6 +64,47 @@ enum Joint {
     Gear(Quat),
 }
 
+/// Where the asset's `Root` joint is; the joints we move hang from it, so theirs are relative to this.
+const ROOT: Vec3 = Vec3::new(0.0, 1.7, 0.0);
+
+/// Two points on the hinge of the control surface called `name`, in the asset's axes, measured from its mesh. The
+/// line runs toward +Z (or up, for the rudder), so a positive angle means the same on both sides.
+fn hinge_line(name: &str) -> Option<(Vec3, Vec3)> {
+    // the left side's, from the root out; the stabilator turns on a shaft at a quarter of its mean chord
+    let (a, b) = match name.trim_end_matches("_L").trim_end_matches("_R") {
+        "Leading_Flap" => (Vec3::new(0.403, 1.820, 1.32), Vec3::new(2.781, 1.771, 4.82)),
+        "Flaperon" => (Vec3::new(3.04, 1.815, 1.68), Vec3::new(3.04, 1.777, 4.43)),
+        "Stabilator" => (Vec3::new(5.58, 1.76, 0.83), Vec3::new(5.58, 1.73, 3.0)),
+        "Rudder" => (Vec3::new(5.79, 2.47, 0.0), Vec3::new(6.91, 4.79, 0.0)),
+        _ => return None,
+    };
+    let mirror = Vec3::new(1.0, 1.0, -1.0);
+    Some(if name.ends_with("_R") { (b * mirror, a * mirror) } else { (a, b) })
+}
+
+/// A control surface's hinge, relative to its joint.
+#[derive(Component, Clone, Copy, Debug)]
+struct Hinged {
+    /// The joint's resting translation.
+    rest: Vec3,
+    /// A point on the hinge, from the joint.
+    at: Vec3,
+    axis: Vec3,
+}
+
+impl Hinged {
+    fn new(name: &str, rest: Vec3) -> Option<Self> {
+        let (a, b) = hinge_line(name)?;
+        Some(Self { rest, at: a - (ROOT + rest), axis: (b - a).normalize() })
+    }
+
+    /// The joint's translation and rotation with its part turned by `angle` about the hinge.
+    fn turned(&self, angle: f32) -> (Vec3, Quat) {
+        let q = Quat::from_axis_angle(self.axis, angle);
+        (self.rest + self.at - q * self.at, q)
+    }
+}
+
 /// The joint called `name` in the asset, if it is one we move.
 fn joint(name: &str) -> Option<Joint> {
     let side = |n: &str| if n.ends_with("_L") { -1.0 } else { 1.0 };
@@ -85,17 +127,22 @@ fn joint(name: &str) -> Option<Joint> {
 }
 
 impl Joint {
-    /// Its rotation for these control positions. About +Z a positive angle lifts a trailing edge (and drops a
-    /// leading edge); about +Y it swings the rudder's trailing edge right.
-    fn rotation(self, a: &Anim) -> Quat {
+    /// How far a control surface is turned about its hinge (radians) for these control positions. A positive angle
+    /// lifts a trailing edge, drops a leading edge and swings the rudder's trailing edge right.
+    fn angle(self, a: &Anim) -> f32 {
         match self {
-            Joint::Stab(side) => Quat::from_rotation_z(a.elev * STAB + side * a.ail * STAB_ROLL),
-            Joint::Flaperon(side) => Quat::from_rotation_z(side * a.ail * FLAPERON - a.flap_deg.to_radians()),
-            Joint::LeadingFlap => Quat::from_rotation_z((a.flap_deg * LEF_PER_TEF).to_radians()),
-            Joint::Rudder => Quat::from_rotation_y(a.rud * RUDDER),
-            Joint::Gear(up) => Quat::IDENTITY.slerp(up, 1.0 - a.gear.clamp(0.0, 1.0)),
+            Joint::Stab(side) => a.elev * STAB + side * a.ail * STAB_ROLL,
+            Joint::Flaperon(side) => side * a.ail * FLAPERON - a.flap_deg.to_radians(),
+            Joint::LeadingFlap => (a.flap_deg * LEF_PER_TEF).to_radians(),
+            Joint::Rudder => a.rud * RUDDER,
+            Joint::Gear(_) => 0.0,
         }
     }
+}
+
+/// A gear joint's rotation with the gear at `gear` (0 up .. 1 down): from rest toward its `up` pose.
+fn gear_turn(up: Quat, gear: f32) -> Quat {
+    Quat::IDENTITY.slerp(up, 1.0 - gear.clamp(0.0, 1.0))
 }
 
 pub struct ViperPlugin;
@@ -126,7 +173,7 @@ pub fn spawn_viper(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mu
         commands.spawn((WorldAssetRoot(scene.clone()), to_ours, Visibility::default(), ChildOf(root))).observe(
             move |ready: On<WorldInstanceReady>,
                   kids: Query<&Children>,
-                  names: Query<&Name>,
+                  names: Query<(&Name, &Transform)>,
                   drawn: Query<(), With<Mesh3d>>,
                   looks: Query<(&GltfMaterialName, &MeshMaterial3d<StandardMaterial>)>,
                   mut mats: ResMut<Assets<StandardMaterial>>,
@@ -137,8 +184,13 @@ pub fn spawn_viper(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mu
                     {
                         touch_up(name.0.as_str(), &mut m);
                     }
-                    if let Some(j) = names.get(e).ok().and_then(|n| joint(n.as_str())) {
+                    if let Ok((name, at_rest)) = names.get(e)
+                        && let Some(j) = joint(name.as_str())
+                    {
                         commands.entity(e).insert((j, PartOf(root)));
+                        if let Some(h) = Hinged::new(name.as_str(), at_rest.translation) {
+                            commands.entity(e).insert(h);
+                        }
                     }
                     if drawn.contains(e) {
                         commands.entity(e).insert(range.clone());
@@ -186,13 +238,17 @@ fn touch_up(name: &str, m: &mut StandardMaterial) {
 }
 
 /// Moves each aircraft's joints to its controls and gear.
-fn pose_joints(crafts: Query<&Anim>, mut joints: Query<(&Joint, &PartOf, &mut Transform)>) {
-    for (j, of, mut t) in &mut joints {
-        if let Ok(a) = crafts.get(of.0) {
-            let r = j.rotation(a);
-            if t.rotation != r {
-                t.rotation = r;
-            }
+fn pose_joints(crafts: Query<&Anim>, mut joints: Query<(&Joint, Option<&Hinged>, &PartOf, &mut Transform)>) {
+    for (j, hinge, of, mut t) in &mut joints {
+        let Ok(a) = crafts.get(of.0) else { continue };
+        let (at, r) = match (*j, hinge) {
+            (Joint::Gear(up), _) => (t.translation, gear_turn(up, a.gear)),
+            (j, Some(h)) => h.turned(j.angle(a)),
+            _ => continue,
+        };
+        if t.rotation != r || t.translation != at {
+            t.rotation = r;
+            t.translation = at;
         }
     }
 }
@@ -201,12 +257,31 @@ fn pose_joints(crafts: Query<&Anim>, mut joints: Query<(&Joint, &PartOf, &mut Tr
 mod tests {
     use super::*;
 
-    /// Where a point of a joint's part ends up, in the asset's axes, relative to the joint.
-    fn moved(j: Joint, a: Anim, p: Vec3) -> Vec3 {
-        j.rotation(&a) * p
+    /// The joints' resting translations in the asset.
+    fn rest(name: &str) -> Vec3 {
+        let left = match name.trim_end_matches("_L").trim_end_matches("_R") {
+            "Leading_Flap" => Vec3::new(1.05, 0.13, 2.8),
+            "Flaperon" => Vec3::new(3.04, 0.12, 2.8),
+            "Stabilator" => Vec3::new(5.35, 0.06, 0.82),
+            "Rudder" => Vec3::new(6.55, 1.8, 0.0),
+            _ => panic!("{name}"),
+        };
+        if name.ends_with("_R") { left * Vec3::new(1.0, 1.0, -1.0) } else { left }
     }
-    const AFT: Vec3 = Vec3::X;
-    const FWD: Vec3 = Vec3::NEG_X;
+
+    /// How far a point of a part (in the asset's axes, at rest) moves with the controls at `a`.
+    fn moved(name: &str, a: Anim, p: Vec3) -> Vec3 {
+        let (t, q) = Hinged::new(name, rest(name)).unwrap().turned(joint(name).unwrap().angle(&a));
+        ROOT + t + q * (p - ROOT - rest(name)) - p
+    }
+
+    /// The middle of a part's hinge.
+    fn middle(name: &str) -> Vec3 {
+        let (a, b) = hinge_line(name).unwrap();
+        (a + b) / 2.0
+    }
+
+    const SURFACES: [&str; 7] = ["Stabilator_L", "Stabilator_R", "Flaperon_L", "Flaperon_R", "Leading_Flap_L", "Leading_Flap_R", "Rudder"];
 
     #[test]
     fn names_map_to_the_moving_parts() {
@@ -215,44 +290,58 @@ mod tests {
         assert!(matches!(joint("Gear_Main_L"), Some(Joint::Gear(_))));
         assert_eq!(joint("F16C_Stabilator_L"), None, "the mesh nodes are not joints");
         assert_eq!(joint("Canopy"), None);
+        assert!(Hinged::new("Gear_Nose", Vec3::ZERO).is_none());
+    }
+
+    #[test]
+    fn every_surface_stays_attached_along_its_hinge() {
+        let a = Anim { elev: 1.0, ail: 0.7, rud: 1.0, flap_deg: 20.0, ..default() };
+        for name in SURFACES {
+            let (p, q) = hinge_line(name).unwrap();
+            assert!(joint(name).unwrap().angle(&a).abs() > 0.05, "{name} turns");
+            assert!(moved(name, a, p).length() < 1e-4 && moved(name, a, q).length() < 1e-4, "{name}");
+            assert!(moved(name, Anim::default(), Vec3::ONE).length() < 1e-5, "{name} rests where the asset has it");
+        }
     }
 
     #[test]
     fn pulling_raises_both_stabilator_trailing_edges() {
         let pull = Anim { elev: 1.0, ..default() };
-        assert!(moved(Joint::Stab(-1.0), pull, AFT).y > 0.3);
-        assert!(moved(Joint::Stab(1.0), pull, AFT).y > 0.3);
+        for name in ["Stabilator_L", "Stabilator_R"] {
+            assert!(moved(name, pull, middle(name) + Vec3::X).y > 0.3);
+        }
     }
 
     #[test]
     fn rolling_right_drops_the_left_flaperon_and_lifts_the_right() {
         let right = Anim { ail: 1.0, ..default() };
-        assert!(moved(Joint::Flaperon(-1.0), right, AFT).y < -0.3);
-        assert!(moved(Joint::Flaperon(1.0), right, AFT).y > 0.3);
-        assert!(moved(Joint::Stab(-1.0), right, AFT).y < 0.0, "tailerons help");
+        assert!(moved("Flaperon_L", right, middle("Flaperon_L") + Vec3::X).y < -0.3);
+        assert!(moved("Flaperon_R", right, middle("Flaperon_R") + Vec3::X).y > 0.3);
+        assert!(moved("Stabilator_L", right, middle("Stabilator_L") + Vec3::X).y < 0.0, "tailerons help");
     }
 
     #[test]
     fn flaps_droop_both_edges() {
         let flap = Anim { flap_deg: 20.0, ..default() };
-        assert!(moved(Joint::Flaperon(-1.0), flap, AFT).y < -0.3);
-        assert!(moved(Joint::Flaperon(1.0), flap, AFT).y < -0.3);
-        assert!(moved(Joint::LeadingFlap, flap, FWD).y < -0.2);
+        for side in ["_L", "_R"] {
+            let (te, le) = (format!("Flaperon{side}"), format!("Leading_Flap{side}"));
+            assert!(moved(&te, flap, middle(&te) + Vec3::X).y < -0.3);
+            assert!(moved(&le, flap, middle(&le) - Vec3::X).y < -0.15);
+        }
     }
 
     #[test]
     fn right_rudder_swings_the_trailing_edge_right() {
         // the asset's right is -Z
-        assert!(moved(Joint::Rudder, Anim { rud: 1.0, ..default() }, AFT).z < -0.4);
+        assert!(moved("Rudder", Anim { rud: 1.0, ..default() }, middle("Rudder") + Vec3::X).z < -0.4);
     }
 
     #[test]
     fn gear_rests_down_and_reaches_the_clips_up_pose() {
         let Some(Joint::Gear(up)) = joint("Gear_Nose") else { panic!() };
-        let g = Joint::Gear(up);
-        assert_eq!(g.rotation(&Anim { gear: 1.0, ..default() }), Quat::IDENTITY);
-        assert!(g.rotation(&Anim { gear: 0.0, ..default() }).angle_between(up) < 1e-4);
-        let half = g.rotation(&Anim { gear: 0.5, ..default() }).angle_between(Quat::IDENTITY);
+        assert_eq!(gear_turn(up, 1.0), Quat::IDENTITY);
+        assert!(gear_turn(up, 0.0).angle_between(up) < 1e-4);
+        let half = gear_turn(up, 0.5).angle_between(Quat::IDENTITY);
         assert!((half - up.angle_between(Quat::IDENTITY) / 2.0).abs() < 1e-3);
     }
 }

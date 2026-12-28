@@ -1,16 +1,17 @@
 //! A small CPU 2-D canvas (anti-aliased lines, filled polygons, discs and rings) for the radar, the flight
 //! bag's moving map and the airport diagrams; the pixels are copied into a Bevy `Image` shown by the UI.
-//! Also the basemap: an aerial picture of the detailed terrain area stitched from the tile imagery.
+//! Also the basemap: a picture of the whole world, drawn from the same map as the ground.
 
-use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use bevy::asset::RenderAssetUsages;
 use bevy::math::Vec2;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::tasks::AsyncComputeTaskPool;
 
 use crate::airports::Airport;
-use crate::tiles::key::TileKey;
+use crate::theater::map::{self, World as Map};
 
 pub type Rgba = [u8; 4];
 
@@ -216,75 +217,81 @@ impl Canvas {
 
 /* ---------- basemap ---------- */
 
-/// Aerial imagery of the detailed area at one tile level, as one RGB picture.
+/// The world from above, one pixel every `BASEMAP_KM`. It is drawn in strips on background threads while the menu
+/// is up; a strip that isn't done yet reads as blank sea.
 #[derive(Resource)]
 pub struct Basemap {
     w: usize,
     h: usize,
-    rgb: Vec<u8>,
-    /// west, south, east, north (degrees)
-    bounds: [f64; 4],
+    strips: Arc<Vec<OnceLock<Vec<[u8; 3]>>>>,
 }
 
-impl Basemap {
-    pub const BLANK: [u8; 3] = [27, 59, 85];
+const BASEMAP_KM: f64 = 0.5;
+const STRIP: usize = 32;
 
-    pub fn empty() -> Self {
-        Self { w: 0, h: 0, rgb: vec![], bounds: [0.0; 4] }
+impl Basemap {
+    pub const BLANK: [u8; 3] = [22, 52, 78];
+
+    /// Start drawing the world.
+    pub fn start(world: &Arc<Map>) -> Self {
+        let (w, h) = ((map::SIZE.0 / BASEMAP_KM) as usize, (map::SIZE.1 / BASEMAP_KM) as usize);
+        let strips: Arc<Vec<OnceLock<Vec<[u8; 3]>>>> = Arc::new((0..h.div_ceil(STRIP)).map(|_| OnceLock::new()).collect());
+        for s in 0..strips.len() {
+            let (world, strips) = (world.clone(), strips.clone());
+            AsyncComputeTaskPool::get()
+                .spawn(async move {
+                    let _ = strips[s].set(Self::draw(&world, w, s * STRIP, ((s + 1) * STRIP).min(h)));
+                })
+                .detach();
+        }
+        Self { w, h, strips }
     }
 
-    /// Stitch level-`z` imagery tiles covering `area` (w, s, e, n) from a tile folder.
-    pub fn load(root: &Path, area: [f64; 4], z: u8) -> Self {
-        let [w, s, e, n] = area;
-        let nw = TileKey::containing(n, w, z);
-        let se = TileKey::containing(s, e, z);
-        let (cols, rows) = ((se.x - nw.x + 1) as usize, (se.y - nw.y + 1) as usize);
-        const T: usize = 512;
-        if cols * rows > 400 {
-            return Self::empty();
-        }
-        let (bw, bh) = (cols * T, rows * T);
-        let mut rgb = vec![0u8; bw * bh * 3];
-        for c in rgb.chunks_exact_mut(3) {
-            c.copy_from_slice(&Self::BLANK);
-        }
-        for ty in 0..rows {
-            for tx in 0..cols {
-                let k = TileKey::new(z, nw.x + tx as u32, nw.y + ty as u32);
-                let p = root.join("img").join(z.to_string()).join(k.x.to_string()).join(format!("{}.jpg", k.y));
-                let Ok(bytes) = std::fs::read(&p) else { continue };
-                let Ok(img) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg) else { continue };
-                let img = img.to_rgb8();
-                if img.width() as usize != T || img.height() as usize != T {
-                    continue;
+    /// Rows `y0..y1` of the picture, with the hills lightly shaded from the north-west.
+    fn draw(world: &Map, w: usize, y0: usize, y1: usize) -> Vec<[u8; 3]> {
+        let mut out = Vec::with_capacity(w * (y1 - y0));
+        for y in y0..y1 {
+            let ky = (y as f64 + 0.5) * BASEMAP_KM;
+            let mut g = world.ground(0.5 * BASEMAP_KM, ky);
+            for x in 0..w {
+                let kx = (x as f64 + 0.5) * BASEMAP_KM;
+                let east = world.ground(kx + BASEMAP_KM, ky);
+                let (mut slope, mut light) = (0.0, 1.0);
+                if !g.water {
+                    let m = BASEMAP_KM * 1000.0;
+                    let (dx, dy) = ((east.h - g.h) / m, (world.ground(kx, ky + BASEMAP_KM).h - g.h) / m);
+                    slope = 1.0 - 1.0 / (1.0 + dx * dx + dy * dy).sqrt();
+                    light = (1.0 - (dx + dy) * 1.5).clamp(0.6, 1.3);
                 }
-                for y in 0..T {
-                    let src = &img.as_raw()[y * T * 3..(y + 1) * T * 3];
-                    let o = ((ty * T + y) * bw + tx * T) * 3;
-                    rgb[o..o + T * 3].copy_from_slice(src);
-                }
+                out.push(world.colour(kx, ky, &g, slope).map(|c| (c as f64 * light).min(255.0) as u8));
+                g = east;
             }
         }
-        let b0 = nw.bounds();
-        let b1 = se.bounds();
-        Self { w: bw, h: bh, rgb, bounds: [b0.w, b1.s, b1.e, b0.n] }
+        out
     }
 
-    /// Colour at a point (nearest texel), or the blank sea colour outside.
+    fn pixel(&self, x: i64, y: i64) -> [u8; 3] {
+        if x < 0 || y < 0 || x >= self.w as i64 || y >= self.h as i64 {
+            return Self::BLANK;
+        }
+        let (x, y) = (x as usize, y as usize);
+        self.strips[y / STRIP].get().map_or(Self::BLANK, |s| s[(y % STRIP) * self.w + x])
+    }
+
+    /// Colour at a point, smoothed between pixels; blank sea off the map.
     #[inline]
     pub fn sample(&self, lat: f64, lon: f64) -> [u8; 3] {
-        if self.w == 0 {
-            return Self::BLANK;
-        }
-        let [w, s, e, n] = self.bounds;
-        let u = (lon - w) / (e - w);
-        let v = (n - lat) / (n - s);
-        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
-            return Self::BLANK;
-        }
-        let (x, y) = ((u * self.w as f64) as usize, (v * self.h as f64) as usize);
-        let i = (y * self.w + x) * 3;
-        [self.rgb[i], self.rgb[i + 1], self.rgb[i + 2]]
+        let (x, y) = map::km_of(lat, lon);
+        let (x, y) = (x / BASEMAP_KM - 0.5, y / BASEMAP_KM - 0.5);
+        let (i, j) = (x.floor(), y.floor());
+        let (u, v) = ((x - i) as f32, (y - j) as f32);
+        let (i, j) = (i as i64, j as i64);
+        let (a, b, c, d) = (self.pixel(i, j), self.pixel(i + 1, j), self.pixel(i, j + 1), self.pixel(i + 1, j + 1));
+        std::array::from_fn(|k| {
+            let top = a[k] as f32 * (1.0 - u) + b[k] as f32 * u;
+            let bottom = c[k] as f32 * (1.0 - u) + d[k] as f32 * u;
+            (top * (1.0 - v) + bottom * v) as u8
+        })
     }
 }
 

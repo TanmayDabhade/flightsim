@@ -36,8 +36,8 @@ const WIND_DETAIL: DVec2 = DVec2::new(-3.0, 4.0);
 /// Repeat lengths of the noise at its three scales, metres. Each divides the first, so one wrap of the
 /// offsets lines all of them up.
 const PERIODS: [f64; 3] = [16_384.0, 4_096.0, 1_024.0];
-/// Fixed reference point for the ground-pinned cloud pattern (SFO).
-const ANCHOR: (f64, f64) = (37.62, -122.38);
+/// Fixed reference point for the ground-pinned cloud pattern.
+const ANCHOR: (f64, f64) = crate::theater::map::CENTRE;
 
 #[derive(ShaderType, Debug, Clone, Copy, Default)]
 pub struct CloudParams {

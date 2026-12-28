@@ -6,7 +6,7 @@
 //!     circuit --host [port] [--name Maverick]     host a game (default port 47800)
 //!     circuit --join 192.168.1.20[:port]          join one
 //!     circuit --server [port]                     headless relay, no window
-//!     circuit --bot 127.0.0.1 [--bots 3]          test pilots circling the Bay, no window
+//!     circuit --bot 127.0.0.1 [--bots 3]          test pilots circling near Halden, no window
 //!
 //! The menu can host and join too, and lists games on the local network (lan.rs).
 

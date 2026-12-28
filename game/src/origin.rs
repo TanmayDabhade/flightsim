@@ -60,7 +60,9 @@ impl Plugin for OriginPlugin {
     fn build(&self, app: &mut App) {
         app.configure_sets(Update, (Frame::Input, Frame::Follow, Frame::Rebase, Frame::Place).chain())
             .add_systems(Update, rebase.in_set(Frame::Rebase))
-            .add_systems(Update, place_anchored.in_set(Frame::Place));
+            // after everything in Update has spawned: a mesh drawn before it is placed shows for one frame at the
+            // origin, turned the wrong way, which for a ground tile is a wall across the whole view
+            .add_systems(PostUpdate, place_anchored.before(TransformSystems::Propagate));
     }
 }
 
@@ -76,6 +78,30 @@ fn place_anchored(origin: Res<RenderOrigin>, mut q: Query<(Ref<EcefAnchor>, &mut
         if all || anchor.is_added() {
             t.translation = origin.local(anchor.0);
             t.rotation = origin.rot;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchored_things_are_placed_in_the_frame_they_spawn() {
+        let origin = RenderOrigin::at(geo::to_ecef(0.3, -150.5, 50.0));
+        let at = geo::to_ecef(0.31, -150.5, 0.0);
+        let mut app = App::new();
+        app.insert_resource(Focus(origin.ecef)).insert_resource(origin.clone()).add_plugins(OriginPlugin);
+        // from the last set of the frame and from outside the sets, as the ground and the taxi lights do
+        app.add_systems(Update, (move |mut c: Commands| drop(c.spawn((EcefAnchor(at), Transform::default())))).in_set(Frame::Place));
+        app.add_systems(Update, move |mut c: Commands| drop(c.spawn((EcefAnchor(at), Transform::default()))));
+        app.update();
+        let mut q = app.world_mut().query::<(&EcefAnchor, &Transform)>();
+        let placed: Vec<Transform> = q.iter(app.world()).map(|(_, t)| *t).collect();
+        assert_eq!(placed.len(), 2);
+        for t in placed {
+            assert_eq!(t.rotation, origin.rot);
+            assert!(t.translation.distance(origin.local(at)) < 1e-3);
         }
     }
 }

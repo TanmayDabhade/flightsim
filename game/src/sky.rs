@@ -1,4 +1,4 @@
-//! Sun and physically based atmosphere (sky + aerial perspective). The sun is fixed in ECEF (a Bay Area
+//! Sun and physically based atmosphere (sky + aerial perspective). The sun is fixed in ECEF (a mid-
 //! afternoon) and re-expressed whenever the render origin moves; the atmosphere's planet is placed so its
 //! surface matches sea level under the origin.
 
@@ -11,7 +11,7 @@ use bevy::prelude::*;
 use crate::geo;
 use crate::origin::{Frame, RenderOrigin};
 
-/// Sun azimuth (from north, clockwise) and elevation at SFO, degrees.
+/// Sun azimuth (from north, clockwise) and elevation at the middle of the map, degrees.
 const SUN_AZ: f64 = 225.0;
 const SUN_EL: f64 = 38.0;
 
@@ -22,7 +22,10 @@ pub struct SkyPlugin;
 
 impl Plugin for SkyPlugin {
     fn build(&self, app: &mut App) {
-        let (e, n, u) = geo::enu(37.62, -122.38);
+        let (e, n, u) = {
+            let (lat, lon) = crate::theater::map::CENTRE;
+            geo::enu(lat, lon)
+        };
         let (az, el) = (SUN_AZ.to_radians(), SUN_EL.to_radians());
         let dir = e * (az.sin() * el.cos()) + n * (az.cos() * el.cos()) + u * el.sin();
         app.insert_resource(ClearColor(Color::BLACK))

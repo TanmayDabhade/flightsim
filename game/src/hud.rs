@@ -1,7 +1,8 @@
-//! The flying HUD, ported from index.html / game.js: task line, speed and altitude tapes, the heading-up radar
-//! with its guidance line, warnings, the tower's radio lines, the landing report, the systems panel along the
-//! bottom and the key help (for the aircraft being flown). Text is only rewritten when it changes, so idle frames
-//! do no layout work.
+//! The flying HUD, laid out for the view from behind the jet: speed and throttle just left of it and height just
+//! right, on bare shadowed text so the world shows through. Around them the task line, the heading-up radar with
+//! its guidance line, warnings, the tower's radio lines, the landing report, the systems that need attention and
+//! the key help (for the aircraft being flown). The marks over the world itself are in marks.rs. Text is only
+//! rewritten when it changes, so idle frames do no layout work.
 
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::math::DVec3;
@@ -19,8 +20,8 @@ use crate::input::Controls;
 use crate::origin::Frame;
 use crate::sim::Sim;
 use crate::taxi::TaxiRoute;
-use crate::tiles::{TileCache, TileSource};
-use crate::ui::{self, glass, text, Fonts, AMBER, DIM, INK, OK, SKY, WARN};
+use crate::theater::Ground;
+use crate::ui::{self, glass, text, Fonts, AMBER, DIM, INK, OK, WARN};
 
 const RADAR_PX: usize = 320;
 
@@ -50,7 +51,6 @@ enum Field {
     Task,
     Spd,
     GAoa,
-    Bank,
     Alt,
     Vs,
     Msl,
@@ -65,8 +65,8 @@ enum Field {
     Gear,
     Hook,
     Flap,
-    Sens,
     Brk,
+    Fuel,
     Fps,
     /// A line of the key help.
     Key(usize),
@@ -92,12 +92,22 @@ impl Plugin for HudPlugin {
     }
 }
 
-fn load_basemap(mut commands: Commands, source: Res<TileSource>) {
-    let map = match (&source.root, source.manifest.areas.first()) {
-        (Some(root), Some(area)) => Basemap::load(root, area.bounds, 9),
-        _ => Basemap::empty(),
-    };
-    commands.insert_resource(map);
+fn load_basemap(mut commands: Commands, ground: Res<Ground>) {
+    commands.insert_resource(Basemap::start(ground.map()));
+}
+
+/// How far the speed and height stand from the middle of the window. The jet's size on screen goes with the window's
+/// height, so this does too: just clear of the wing tips.
+const BESIDE_JET: Val = Val::Vh(27.0);
+
+/// Text straight over the world, with a shadow to read against bright sky.
+fn lit(s: &'static str, f: TextFont, c: Color) -> impl Bundle {
+    (text(s, f, c), TextShadow { offset: Vec2::splat(1.5), color: Color::srgba(0.0, 0.0, 0.0, 0.7) })
+}
+
+/// Where the speed group goes: beside the jet, or clear of the flight bag while that's open.
+fn left_place(efb_open: bool) -> (Val, Val, UiRect) {
+    if efb_open { (Val::Px(632.0), Val::Auto, UiRect::ZERO) } else { (Val::Auto, Val::Percent(50.0), UiRect::right(BESIDE_JET)) }
 }
 
 fn spawn(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMut<Assets<Image>>) {
@@ -111,10 +121,9 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMut<Assets<Im
     commands
         .spawn((HudRoot, Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, Visibility::Hidden))
         .with_children(|root| {
-            // brief: title and the current task
+            // the current task
             root.spawn(Node { flex_direction: FlexDirection::Column, max_width: Val::Px(440.0), row_gap: Val::Px(6.0), ..abs(Val::Px(16.0), auto, Val::Px(14.0), auto) })
                 .with_children(|b| {
-                    b.spawn(text("Circuit", f.bold(30.0), INK));
                     b.spawn((
                         Node { padding: UiRect::axes(Val::Px(11.0), Val::Px(7.0)), border: UiRect::left(Val::Px(3.0)), border_radius: BorderRadius::new(Val::ZERO, Val::Px(6.0), Val::Px(6.0), Val::ZERO), ..default() },
                         BackgroundColor(ui::GLASS),
@@ -123,29 +132,38 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMut<Assets<Im
                     .with_child((text("", f.medium(16.0), INK), Field::Task));
                 });
 
-            // airspeed tape
-            root.spawn((LeftTape, glass(Node { flex_direction: FlexDirection::Column, padding: UiRect::new(Val::Px(14.0), Val::Px(14.0), Val::Px(10.0), Val::Px(12.0)), min_width: Val::Px(112.0), ..abs(Val::Px(16.0), auto, Val::Percent(40.0), auto) })))
-                .with_children(|t| {
-                    t.spawn(text("Airspeed", f.medium(14.0), DIM));
-                    t.spawn(Node { align_items: AlignItems::Baseline, column_gap: Val::Px(4.0), ..default() }).with_children(|r| {
-                        r.spawn((text("0", f.semi(46.0), INK), Field::Spd));
-                        r.spawn(text("kt", f.medium(14.0), DIM));
-                    });
-                    t.spawn((text("1.0 G · AoA 0°", f.medium(18.0), SKY), Field::GAoa));
-                    t.spawn((text("Bank 0°", f.medium(15.0), DIM), Field::Bank));
+            // left of the jet: throttle, speed, G and angle of attack
+            let (left, right, margin) = left_place(false);
+            root.spawn((LeftTape, Node { align_items: AlignItems::Center, column_gap: Val::Px(12.0), margin, ..abs(left, right, Val::Percent(42.0), auto) })).with_children(|t| {
+                t.spawn(Node { flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: Val::Px(4.0), width: Val::Px(44.0), ..default() }).with_children(|b| {
+                    b.spawn((Node { width: Val::Px(8.0), height: Val::Px(84.0), border_radius: BorderRadius::all(Val::Px(4.0)), overflow: Overflow::clip(), ..default() }, BackgroundColor(Color::srgba(0.03, 0.08, 0.12, 0.55))))
+                        .with_child((ThrottleFill, Node { position_type: PositionType::Absolute, bottom: Val::ZERO, width: Val::Percent(100.0), height: Val::Percent(0.0), ..default() }, BackgroundColor(AMBER)));
+                    b.spawn((lit("0%", f.semi(15.0), INK), Field::Thr));
                 });
+                t.spawn(Node { flex_direction: FlexDirection::Column, align_items: AlignItems::End, min_width: Val::Px(96.0), ..default() }).with_children(|c| {
+                    c.spawn(Node { align_items: AlignItems::Baseline, column_gap: Val::Px(4.0), ..default() }).with_children(|r| {
+                        r.spawn((lit("0", f.semi(42.0), INK), Field::Spd));
+                        r.spawn(lit("kt", f.medium(15.0), INK));
+                    });
+                    c.spawn((lit("1.0 G · AoA 0°", f.medium(17.0), INK), Field::GAoa));
+                });
+            });
 
-            // altitude tape
-            root.spawn(glass(Node { flex_direction: FlexDirection::Column, align_items: AlignItems::End, padding: UiRect::new(Val::Px(14.0), Val::Px(14.0), Val::Px(10.0), Val::Px(12.0)), min_width: Val::Px(112.0), ..abs(auto, Val::Px(16.0), Val::Percent(40.0), auto) }))
-                .with_children(|t| {
-                    t.spawn(text("Altitude", f.medium(14.0), DIM));
-                    t.spawn(Node { align_items: AlignItems::Baseline, column_gap: Val::Px(4.0), ..default() }).with_children(|r| {
-                        r.spawn((text("0", f.semi(46.0), INK), Field::Alt));
-                        r.spawn(text("ft", f.medium(14.0), DIM));
-                    });
-                    t.spawn((text("0 ft/min", f.medium(18.0), SKY), Field::Vs));
-                    t.spawn((text("", f.medium(15.0), DIM), Field::Msl));
+            // right of the jet: height above the ground, climb rate, height above the sea
+            root.spawn(Node { flex_direction: FlexDirection::Column, margin: UiRect::left(BESIDE_JET), ..abs(Val::Percent(50.0), auto, Val::Percent(42.0), auto) }).with_children(|t| {
+                t.spawn(Node { align_items: AlignItems::Baseline, column_gap: Val::Px(4.0), ..default() }).with_children(|r| {
+                    r.spawn((lit("0", f.semi(42.0), INK), Field::Alt));
+                    r.spawn(lit("ft", f.medium(15.0), INK));
                 });
+                t.spawn((lit("0 ft/min", f.medium(17.0), INK), Field::Vs));
+                t.spawn((lit("", f.medium(15.0), INK), Field::Msl));
+            });
+
+            // heading, under the middle of the tape (marks.rs)
+            root.spawn(Node { width: Val::Percent(100.0), justify_content: JustifyContent::Center, ..abs(Val::ZERO, auto, Val::Px(46.0), auto) }).with_children(|w| {
+                w.spawn((Node { padding: UiRect::axes(Val::Px(10.0), Val::Px(1.0)), border: UiRect::top(Val::Px(2.0)), border_radius: BorderRadius::all(Val::Px(4.0)), ..default() }, BackgroundColor(ui::GLASS), BorderColor::all(AMBER)))
+                    .with_child((text("000°", f.semi(20.0), INK), Field::Hdg));
+            });
 
             // radar and guidance
             root.spawn(glass(Node { flex_direction: FlexDirection::Column, width: Val::Px(172.0), padding: UiRect::all(Val::Px(6.0)), border_radius: BorderRadius::all(Val::Px(12.0)), ..abs(auto, Val::Px(16.0), Val::Px(14.0), auto) }))
@@ -155,7 +173,7 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMut<Assets<Im
                 });
 
             // radio lines, top centre
-            root.spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(4.0), width: Val::Px(560.0), margin: UiRect::left(Val::Px(-280.0)), ..abs(Val::Percent(50.0), auto, Val::Px(14.0), auto) })
+            root.spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(4.0), width: Val::Px(560.0), margin: UiRect::left(Val::Px(-280.0)), ..abs(Val::Percent(50.0), auto, Val::Px(84.0), auto) })
                 .with_children(|r| {
                     for i in 0..3 {
                         r.spawn((
@@ -174,7 +192,7 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMut<Assets<Im
 
             // warning strip, centred
             let row = |top: Val, bottom: Val| Node { width: Val::Percent(100.0), justify_content: JustifyContent::Center, ..abs(Val::ZERO, auto, top, bottom) };
-            root.spawn(row(Val::Px(150.0), auto)).with_children(|w| {
+            root.spawn(row(Val::Px(196.0), auto)).with_children(|w| {
                 w.spawn((WarnBox, Node { padding: UiRect::axes(Val::Px(16.0), Val::Px(8.0)), border_radius: BorderRadius::all(Val::Px(8.0)), ..default() }, BackgroundColor(WARN.with_alpha(0.92)), Visibility::Hidden))
                     .with_child((text("", f.semi(17.0), Color::WHITE), Field::Warn));
             });
@@ -194,26 +212,15 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMut<Assets<Im
                 });
             });
 
-            // systems panel along the bottom
-            root.spawn(Node { width: Val::Percent(100.0), justify_content: JustifyContent::Center, ..abs(Val::ZERO, auto, auto, Val::Px(16.0)) }).with_children(|w| {
-                w.spawn(glass(Node { column_gap: Val::Px(18.0), align_items: AlignItems::Center, padding: UiRect::axes(Val::Px(16.0), Val::Px(9.0)), border_radius: BorderRadius::all(Val::Px(12.0)), ..default() }))
-                    .with_children(|p| {
-                        p.spawn(Node { align_items: AlignItems::Center, column_gap: Val::Px(8.0), ..default() }).with_children(|t| {
-                            t.spawn(text("Throttle", f.medium(14.0), DIM));
-                            t.spawn((Node { width: Val::Px(150.0), height: Val::Px(10.0), border_radius: BorderRadius::all(Val::Px(5.0)), overflow: Overflow::clip(), ..default() }, BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.14))))
-                                .with_child((ThrottleFill, Node { width: Val::Percent(0.0), height: Val::Percent(100.0), ..default() }, BackgroundColor(AMBER)));
-                            t.spawn((text("0%", f.semi(16.0), INK), Field::Thr, Node { min_width: Val::Px(40.0), ..default() }));
-                        });
-                        p.spawn(Node { align_items: AlignItems::Baseline, column_gap: Val::Px(6.0), ..default() }).with_children(|h| {
-                            h.spawn(text("Heading", f.medium(13.0), DIM));
-                            h.spawn((text("000°", f.semi(22.0), INK), Field::Hdg));
-                        });
-                        for fld in [Field::Gear, Field::Hook, Field::Flap, Field::Sens, Field::Brk] {
-                            p.spawn((text("", f.medium(14.0), DIM), fld));
-                        }
-                        p.spawn((text("", f.medium(12.0), DIM), Field::Fps));
-                    });
+            // systems along the bottom: only what's out, on or moving, and the fuel
+            root.spawn(Node { width: Val::Percent(100.0), justify_content: JustifyContent::Center, column_gap: Val::Px(18.0), ..abs(Val::ZERO, auto, auto, Val::Px(42.0)) }).with_children(|p| {
+                for fld in [Field::Gear, Field::Flap, Field::Hook, Field::Brk, Field::Fuel] {
+                    p.spawn((lit("", f.semi(17.0), INK), fld));
+                }
             });
+
+            // frame rate, bottom right
+            root.spawn((lit("", f.medium(12.0), DIM), Field::Fps, abs(auto, Val::Px(16.0), auto, Val::Px(12.0))));
 
             // key help, bottom left
             root.spawn((KeysBox, glass(Node { flex_direction: FlexDirection::Column, padding: UiRect::axes(Val::Px(12.0), Val::Px(10.0)), row_gap: Val::Px(2.0), ..abs(Val::Px(16.0), auto, auto, Val::Px(70.0)) })))
@@ -225,16 +232,12 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMut<Assets<Im
         });
 }
 
-fn on_off(on: bool) -> Color {
-    if on { AMBER } else { DIM }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn texts(
     game: Res<Game>,
     sim: Res<Sim>,
     airports: Res<Airports>,
-    cache: Res<TileCache>,
+    ground: Res<Ground>,
     controls: Res<Controls>,
     diag: Res<DiagnosticsStore>,
     rs: Option<Res<RenderScale>>,
@@ -247,7 +250,7 @@ fn texts(
     let s = &sim.fs;
     let g = sim.geo();
     let agl = sim.agl().max(0.0);
-    let (warn, _) = game::warning(&game, &sim, &cache);
+    let (warn, _) = game::warning(&game, &sim, &ground);
     let hdg = {
         let h = sim.heading_deg().round() as i32 % 360;
         if h == 0 { 360 } else { h }
@@ -261,11 +264,7 @@ fn texts(
         let (v, col): (String, Option<Color>) = match *f {
             Field::Task => (if set.list.is_empty() { String::new() } else { game::task_text(&game, set, &sim) }, None),
             Field::Spd => (format!("{:.0}", s.speed * KT), None),
-            Field::GAoa => (format!("{:.1} G · AoA {:.0}°", s.gload, s.alpha.to_degrees()), Some(if hot { WARN } else { SKY })),
-            Field::Bank => {
-                let b = s.roll.to_degrees();
-                (format!("Bank {:.0}° {}", b.abs(), if b.abs() < 1.0 { "" } else if b > 0.0 { "R" } else { "L" }), None)
-            }
+            Field::GAoa => (format!("{:.1} G · AoA {:.0}°", s.gload, s.alpha.to_degrees()), Some(if hot { WARN } else { INK })),
             Field::Alt => (format!("{:.0}", agl * 3.280_84), None),
             Field::Vs => {
                 let fpm = (s.vs * 196.85 / 10.0).round() * 10.0;
@@ -280,25 +279,20 @@ fn texts(
             Field::ReportText => (game.report.as_ref().map(|r| r.1.clone()).unwrap_or_default(), None),
             Field::Thr => (format!("{:.0}%{}", s.throttle * 100.0, if ac.afterburner() && s.throttle > 0.9 { " AB" } else { "" }), None),
             Field::Hdg => (format!("{hdg:03}°"), None),
-            Field::Gear if !ac.retractable() => ("Gear fixed".into(), Some(DIM)),
-            Field::Gear => (
-                (if s.gear_pos > 0.97 { "Gear down" } else if s.gear_pos < 0.03 { "Gear up" } else { "Gear moving" }).into(),
-                Some(on_off(s.gear_pos > 0.03)),
-            ),
-            Field::Hook if !ac.hook => (String::new(), None),
-            Field::Hook => (
-                (if s.hook_pos > 0.9 { "Hook down" } else if s.hook_pos < 0.1 { "Hook up" } else { "Hook moving" }).into(),
-                Some(on_off(s.hook_pos > 0.1)),
-            ),
+            Field::Gear if !ac.retractable() || s.gear_pos < 0.03 => (String::new(), None),
+            Field::Gear => ((if s.gear_pos > 0.97 { "Gear down" } else { "Gear moving" }).into(), Some(if s.gear_pos > 0.97 { OK } else { AMBER })),
+            Field::Hook if !ac.hook || s.hook_pos < 0.1 => (String::new(), None),
+            Field::Hook => ((if s.hook_pos > 0.9 { "Hook down" } else { "Hook moving" }).into(), Some(AMBER)),
+            Field::Flap if s.tef <= 0.5 => (String::new(), None),
             Field::Flap => {
                 let names = ac.flaps.settings;
-                (format!("Flaps {}", names[s.flap_sel.min(names.len() - 1)].name), Some(on_off(s.tef > 0.5)))
+                (format!("Flaps {}", names[s.flap_sel.min(names.len() - 1)].name), Some(OK))
             }
-            Field::Sens => (format!("Stick {:.0}%", game.settings.sens * 100.0), None),
-            Field::Brk => ((if braking { "Brakes on" } else { "Brakes off" }).into(), Some(on_off(braking))),
+            Field::Brk => ((if braking { "Brakes" } else { "" }).into(), Some(AMBER)),
+            Field::Fuel => (format!("Fuel {}", aircraft::fuel_text(s.fuel)), None),
             Field::Fps => (
                 match &rs {
-                    Some(rs) => format!("{fps:.0} fps · {:.0}% res · {} · fuel {}", rs.scale * 100.0, ac.short, aircraft::fuel_text(s.fuel)),
+                    Some(rs) => format!("{} · stick {:.0}% · {fps:.0} fps · {:.0}% res", ac.short, game.settings.sens * 100.0, rs.scale * 100.0),
                     None => format!("{fps:.0} fps"),
                 },
                 None,
@@ -321,7 +315,7 @@ fn texts(
 fn layout(
     game: Res<Game>,
     sim: Res<Sim>,
-    cache: Res<TileCache>,
+    ground: Res<Ground>,
     mut root: Query<&mut Visibility, With<HudRoot>>,
     mut keys: Query<&mut Visibility, (With<KeysBox>, Without<HudRoot>)>,
     mut warn: Query<&mut Visibility, (With<WarnBox>, Without<HudRoot>, Without<KeysBox>)>,
@@ -338,7 +332,7 @@ fn layout(
     for mut v in &mut keys {
         v.set_if_neq(vis(game.show_keys && !game.efb_open));
     }
-    let (w, _) = game::warning(&game, &sim, &cache);
+    let (w, _) = game::warning(&game, &sim, &ground);
     for mut v in &mut warn {
         v.set_if_neq(vis(!w.is_empty()));
     }
@@ -353,21 +347,23 @@ fn layout(
             bg.0 = ui::GLASS.with_alpha(a);
         }
     }
-    let left = if game.efb_open { Val::Px(632.0) } else { Val::Px(16.0) };
+    let (left, right, margin) = left_place(game.efb_open);
     for mut n in &mut tape {
         if n.left != left {
             n.left = left;
+            n.right = right;
+            n.margin = margin;
         }
     }
     let pct = Val::Percent((sim.fs.throttle * 100.0) as f32);
     for mut n in &mut fill {
-        if n.width != pct {
-            n.width = pct;
+        if n.height != pct {
+            n.height = pct;
         }
     }
 }
 
-/// Redraw the heading-up radar a few times a second: aerial basemap, runways and taxiways, the taxi route on
+/// Redraw the heading-up radar a few times a second: basemap, runways and taxiways, the taxi route on
 /// the ground, the flight plan in the air, a pointer to the nearest field, and the jet.
 #[allow(clippy::too_many_arguments)]
 fn radar(

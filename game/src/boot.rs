@@ -1,13 +1,13 @@
 //! Opening the game: the menu comes up on its own, over an opaque backdrop (the 3-D view behind it shows only sky),
 //! with no terrain streaming and no airport models. Pressing Fly loads the world: the airport models are made, and
 //! the terrain around the start streams in behind a loading screen; the flight starts once the ground is in
-//! (or after `MAX_WAIT`, so a slow disk never strands you there).
+//! (or after `MAX_WAIT`, so a slow machine never strands you there).
 
 use bevy::prelude::*;
 
 use crate::airports::Airports;
 use crate::game::{self, Game, Screen, StartCtx, World};
-use crate::tiles::TileCache;
+use crate::theater::Ground;
 use crate::ui::{Fonts, DIM, INK, SCREEN_DK, SKY};
 
 /// Shortest loading screen (s): long enough for the first tiles around the start to be asked for.
@@ -109,7 +109,7 @@ fn load(
         *settled = 0;
         return;
     };
-    let (_, loading) = ctx.cache.stats();
+    let (_, loading) = ctx.ground.stats();
     *settled = if loading == 0 { *settled + 1 } else { 0 };
     let waited = now - t0;
     if (waited >= MIN_WAIT && *settled >= SETTLED_FRAMES) || waited >= MAX_WAIT {
@@ -125,7 +125,7 @@ fn load(
 fn show(
     game: Res<Game>,
     airports: Res<Airports>,
-    cache: Res<TileCache>,
+    ground: Res<Ground>,
     time: Res<Time<Real>>,
     mut backdrop: Query<&mut Visibility, (With<Backdrop>, Without<LoadingRoot>)>,
     mut root: Query<&mut Visibility, (With<LoadingRoot>, Without<Backdrop>)>,
@@ -143,7 +143,7 @@ fn show(
     }
     let World::Loading(since) = game.world else { return };
     let waited = since.map_or(0.0, |t| time.elapsed_secs_f64() - t);
-    let (ready, pending) = cache.stats();
+    let (ready, pending) = ground.stats();
     let name = airports.0.list.get(game.sel).map(|a| format!("{}  {}", game::short_name(&a.name), a.ident)).unwrap_or_default();
     for (which, mut t) in &mut texts {
         let s = match which {

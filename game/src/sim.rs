@@ -18,7 +18,7 @@ use crate::game::{Game, Screen};
 use crate::geo;
 use crate::input::Controls;
 use crate::origin::{Focus, Frame, RenderOrigin};
-use crate::tiles::TileCache;
+use crate::theater::Ground;
 
 /// "Took off" once this high above the ground (300 ft), as in the JS version.
 pub const TAKEOFF_AGL: f64 = 91.0;
@@ -170,15 +170,15 @@ impl Sim {
     }
 }
 
-/// The ground under a point: airport pavement wins, then the terrain tiles (levelled around airports).
-pub fn surface(cache: &TileCache, airports: &AirportSet, lat: f64, lon: f64) -> Surface {
+/// The ground under a point: airport pavement wins, then the terrain (levelled around airports).
+pub fn surface(ground: &Ground, airports: &AirportSet, lat: f64, lon: f64) -> Surface {
     if let Some((i, p)) = airports.pavement(lat, lon) {
         let ap = &airports.list[i];
         let runway = if p == Pave::Runway { ap.runway_at(ap.local(lat, lon)) } else { None };
         return Surface { h: ap.elev + PAVE_H, under: Under::Pavement(p), airport: Some(i), runway };
     }
-    let h = cache.ground_height(lat, lon).unwrap_or(0.0).max(0.0);
-    let water = cache.water(lat, lon).unwrap_or(0.0) > 0.5;
+    let h = ground.height(lat, lon);
+    let water = ground.is_water(lat, lon);
     Surface { h, under: if water { Under::Water } else { Under::Terrain }, airport: None, runway: None }
 }
 
@@ -225,7 +225,7 @@ impl Plugin for SimPlugin {
     }
 }
 
-fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, airports: Res<Airports>, time: Res<Time>) {
+fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, ground: Res<Ground>, airports: Res<Airports>, time: Res<Time>) {
     let dt = time.delta_secs_f64();
     let s: &mut Sim = &mut sim;
     let airports: &AirportSet = &airports.0;
@@ -251,7 +251,7 @@ fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, ai
         s.q = (r.inverse() * s.fs.q).normalize();
         s.pos += s.v * dt;
         let g = geo::from_ecef(s.pos);
-        let here = surface(&cache, airports, g.lat, g.lon);
+        let here = surface(&ground, airports, g.lat, g.lon);
         s.pos = geo::to_ecef(g.lat, g.lon, here.h + gear_h);
         s.surf = here;
         if lift > G * 1.02 && s.fs.elev > 0.0 {
@@ -292,7 +292,7 @@ fn step(mut sim: ResMut<Sim>, controls: Res<Controls>, cache: Res<TileCache>, ai
     s.pos += s.v * dt;
 
     let g = geo::from_ecef(s.pos);
-    let here = surface(&cache, airports, g.lat, g.lon);
+    let here = surface(&ground, airports, g.lat, g.lon);
     s.surf = here;
     if let Some(top) = airports.building_top(g.lat, g.lon)
         && g.h - gear_h < top

@@ -2,7 +2,7 @@
 //! horizon. Drag with the left mouse button to orbit freely, scroll to zoom, C to snap back behind the jet.
 
 use bevy::anti_alias::smaa::Smaa;
-use bevy::camera::{Exposure, RenderTarget};
+use bevy::camera::{Exposure, RenderTarget, ShadowLodOrigin};
 use bevy::image::{ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
@@ -18,7 +18,7 @@ use crate::craft::{Player, Pose};
 use crate::geo;
 use crate::origin::{Focus, Frame, RenderOrigin};
 use crate::sim::Sim;
-use crate::tiles::TileCache;
+use crate::theater::Ground;
 use crate::ui::PointerOverUi;
 
 const FOV_DEG: f32 = 60.0;
@@ -113,6 +113,10 @@ fn spawn_camera(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         // bind (bevy_pbr panics without one); the menu's opaque backdrop hides it meanwhile (boot.rs)
         Camera { order: -1, ..default() },
         RenderTarget::Image(image.into()),
+        // Shadow maps measure draw distances (VisibilityRange) from this camera. Left to choose, Bevy takes the one that
+        // renders to the window: the interface's, which sits at the render origin, so the jet lost its shadow wherever
+        // it was more than its near model's 400 m from there.
+        ShadowLodOrigin,
         Projection::Perspective(PerspectiveProjection { fov: FOV_DEG.to_radians(), near: 0.3, far: 2.0e7, ..default() }),
         AtmosphereSettings { aerial_view_lut_max_distance: 1.5e5, ..default() },
         // ambient light and reflections from the sky: 128² keeps the jet's glossy panels and canopy reflecting a
@@ -173,7 +177,7 @@ fn follow(
     poses: Query<&Pose>,
     spectate: Res<Spectate>,
     sim: Res<Sim>,
-    cache: Res<TileCache>,
+    ground: Res<Ground>,
     time: Res<Time>,
     mut chase: ResMut<Chase>,
     mut view: ResMut<CameraView>,
@@ -234,7 +238,7 @@ fn follow(
     };
     let mut cam = pose.pos + to_ecef * off;
     let cg = geo::from_ecef(cam);
-    let floor = cache.ground_height(cg.lat, cg.lon).unwrap_or(0.0).max(0.0) + 1.8;
+    let floor = ground.height(cg.lat, cg.lon) + 1.8;
     if cg.h < floor {
         cam = geo::to_ecef(cg.lat, cg.lon, floor);
     }

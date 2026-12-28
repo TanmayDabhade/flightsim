@@ -1,4 +1,4 @@
-// Terrain: aerial imagery, CC0 detail near the camera, water where the mask says so. Forward pass only.
+// Terrain: the tile's colour picture, CC0 detail near the camera, water where the mask says so. Forward pass only.
 
 #import bevy_pbr::{
     pbr_fragment::pbr_input_from_standard_material,
@@ -8,7 +8,6 @@
 }
 
 struct TerrainParams {
-    water_rect: vec4<f32>,
     detail: vec4<f32>,
     means: vec4<f32>,
     scales: vec4<f32>,
@@ -73,8 +72,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var n = normalize(mix(pbr_input.N, nd, fade));
 
     // water
-    let wuv = in.uv * params.water_rect.zw + params.water_rect.xy;
-    let w = smoothstep(0.35, 0.65, textureSample(water_tex, water_smp, wuv).r);
+    let w = smoothstep(0.35, 0.65, textureSample(water_tex, water_smp, in.uv).r);
     let tm = globals.time;
     let w1 = ripples(uvm, 512.0, vec2<f32>(0.0049, 0.0018), tm, 0.55);
     let w2 = ripples(uvm, 128.0, vec2<f32>(-0.0041, 0.0093), tm, 0.8);
@@ -82,7 +80,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let s = w1.xy + w2.xy + w3.xy;
     let nw = normalize(n0 - t * s.x + b * s.y);
     n = normalize(mix(n, nw, w));
-    // turbid bay water: mostly a deep blue-green, keeping a little of the photo's tone so channels still read
+    // mostly a deep blue-green, keeping some of the tile's own colour so shallows still read
     color = mix(color, mix(vec3<f32>(0.012, 0.032, 0.04), base * 0.5, 0.3), w);
     // roughness: glassy up close; far away the ripples the mips averaged out widen the sun's glint instead
     let a0 = 0.05 * 0.05;
