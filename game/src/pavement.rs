@@ -1,5 +1,5 @@
 //! Pavement material: the airport meshes' vertex colours with procedural surface detail on top, so runways,
-//! taxiways and aprons stop looking like flat plastic. Asphalt gets aggregate grain, patching, sealed cracks
+//! taxiways and aprons stop looking like flat plastic. Asphalt gets aggregate grain, paving seams, cut repairs, sealed cracks
 //! and tyre rubber streaked along the runway; concrete gets slab joints and per-slab tint and stains; paint
 //! gets scuffed and worn through. Every layer fades out as its scale drops below a pixel, so nothing shimmers
 //! at a distance.

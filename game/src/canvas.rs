@@ -263,7 +263,7 @@ impl Basemap {
                     slope = 1.0 - 1.0 / (1.0 + dx * dx + dy * dy).sqrt();
                     light = (1.0 - (dx + dy) * 1.5).clamp(0.6, 1.3);
                 }
-                out.push(world.colour(kx, ky, &g, slope).map(|c| (c as f64 * light).min(255.0) as u8));
+                out.push(world.colour(kx, ky, &g, slope, BASEMAP_KM * 1000.0).map(|c| (c as f64 * light).min(255.0) as u8));
                 g = east;
             }
         }
