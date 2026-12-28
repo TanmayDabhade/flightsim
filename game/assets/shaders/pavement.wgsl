@@ -56,14 +56,52 @@ fn fbm(p: vec2<f32>, wavelength: f32, octaves: i32, footprint: f32) -> f32 {
     return sum * 2.0;
 }
 
-// Thin dark lines where a noise field crosses its midpoint (sealed cracks), faded when they'd alias.
-fn cracks(p: vec2<f32>, scale: f32, width: f32, footprint: f32) -> f32 {
-    let n = vnoise(p / scale) + 0.35 * vnoise(p / (scale * 0.37) + vec2<f32>(5.2, 1.3));
-    let d = abs(n - 0.68);
-    let line = 1.0 - smoothstep(width * 0.5, width, d);
-    // only some stretches are cracked
-    let zone = smoothstep(0.55, 0.75, vnoise(p / (scale * 3.0) + vec2<f32>(31.0, 7.0)));
-    return line * zone * keep(scale * width * 6.0, footprint);
+// A line `width` metres wide where `d` (metres) is 0, faded when it would alias; `footprint` is a pixel's size
+// measured across the line, which at a low angle is far smaller than along it.
+fn line(d: f32, width: f32, footprint: f32) -> f32 {
+    let edge = max(footprint * 0.7, 0.01);
+    return (1.0 - smoothstep(width * 0.5, width * 0.5 + edge, abs(d))) * keep(width * 14.0, footprint);
+}
+
+// What paving crews leave on a strip: x darkens (seams, cracks, tar), y is fresh asphalt (0..1).
+// `along` is metres down the strip, `lane` -1..1 across it; the paver laid it in six passes, each a sixth of the width.
+fn paving(uvm: vec2<f32>, along: f32, lane: f32, footprint: f32) -> vec2<f32> {
+    let across = (lane + 1.0) * 3.0;
+    let foot_along = fwidth(along);
+    // passes per metre: how fast `across` changes over the ground, from how both change over the screen
+    let ux = dpdx(uvm);
+    let uy = dpdy(uvm);
+    let ax = dpdx(across);
+    let ay = dpdy(across);
+    let det = ux.x * uy.y - ux.y * uy.x;
+    let slope = vec2<f32>(ax * uy.y - ay * ux.y, ay * ux.x - ax * uy.x) / select(det, 1e-9, abs(det) < 1e-9);
+    let per_m = clamp(length(slope), 0.1, 0.5);
+    let foot_across = fwidth(across) / per_m;
+    let pass_no = clamp(floor(across), 0.0, 5.0);
+    let wobble = (vnoise(vec2<f32>(along / 3.0, pass_no * 7.0)) - 0.5) * 0.05;
+    let to_seam = (abs(fract(across + 0.5) - 0.5)) / per_m + wobble;
+    let inner = step(0.5, across) * step(across, 5.5); // the outside edges aren't seams
+    var dark = line(to_seam, 0.035, foot_across) * 0.35 * inner;
+
+    // cracks straight across a pass or two, sealed with tar; the older ones are longer
+    let cell = floor(along / 11.0);
+    let at = (cell + 0.2 + 0.6 * hash(vec2<i32>(i32(cell), 11))) * 11.0;
+    let bend = (vnoise(vec2<f32>(across * 2.3, cell * 5.1)) - 0.5) * 0.7 + (vnoise(vec2<f32>(across * 9.0, cell * 3.7)) - 0.5) * 0.12;
+    let first = floor(hash(vec2<i32>(i32(cell), 23)) * 6.0);
+    let last = first + 1.0 + floor(hash(vec2<i32>(i32(cell), 37)) * 3.0);
+    let there = step(0.35, hash(vec2<i32>(i32(cell), 41))) * step(first, across) * step(across, last);
+    dark = dark + line(along - at - bend, 0.045, foot_along) * 0.5 * there;
+
+    // repairs: a rectangle cut out of one pass and filled with newer, darker asphalt, tarred round the edge
+    let block = vec2<i32>(i32(floor(along / 26.0)), i32(pass_no) + 100);
+    let len = 2.5 + 9.0 * hash(block + vec2<i32>(0, 50));
+    let from_start = fract(along / 26.0) * 26.0 - 3.0 - 10.0 * hash(block + vec2<i32>(0, 90));
+    let side = (0.5 - abs(fract(across) - 0.5)) / per_m - 0.12;
+    let inside = min(min(from_start, len - from_start), side);
+    let has = step(0.86, hash(block));
+    let fresh = has * smoothstep(0.0, 0.04 + max(foot_along, foot_across), inside) * keep(3.0, footprint);
+    dark = dark + has * line(inside, 0.05, max(foot_along, foot_across)) * 0.4;
+    return vec2<f32>(dark, fresh);
 }
 
 @fragment
@@ -85,14 +123,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let grain = fbm(uvm, 0.35, 4, footprint);
 
     if kind < 0.5 {
-        // asphalt
-        var k = 1.0 + broad * 0.16 + grain * 0.14;
-        // patched / resealed blotches: a touch darker and smoother
-        let repair = smoothstep(0.62, 0.68, vnoise(uvm / 14.0 + vec2<f32>(3.0, 8.0))) * keep(6.0, footprint);
-        k = k * (1.0 - repair * 0.22);
-        rough = rough - repair * 0.08;
-        // sealed cracks: tar lines, darker than the surface
-        k = k * (1.0 - cracks(uvm, 9.0, 0.035, footprint) * 0.45);
+        // asphalt: stones of every size in a darker binder, bleached a little unevenly by the weather
+        let stones = fbm(uvm, 0.09, 2, footprint);
+        var k = 1.0 + broad * 0.10 + grain * 0.24 + stones * 0.22;
+        let strip = paving(uvm, lane.x, clamp(lane.y, -1.0, 1.0), footprint) * (1.0 - step(1.5, abs(lane.y)));
+        k = k * (1.0 - strip.y * 0.2) * (1.0 - clamp(strip.x, 0.0, 0.8));
+        rough = rough - strip.y * 0.05 - strip.x * 0.15;
         // on a strip: wear and polish along the middle, where the wheels run
         let on_lane = 1.0 - step(1.5, abs(lane.y));
         let mid = exp(-(lane.y * lane.y) / (0.18 * 0.18)) * on_lane;
@@ -116,13 +152,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let stain = smoothstep(0.58, 0.8, vnoise(uvm / 7.0 + vec2<f32>(11.0, 2.0)) + broad * 0.2);
         var k = tone * (1.0 + broad * 0.10 + grain * 0.10);
         k = k * (1.0 - joint * 0.5) * (1.0 - stain * 0.35 * keep(3.0, footprint));
-        k = k * (1.0 - cracks(uvm, 11.0, 0.03, footprint) * 0.3);
         color = base * mix(1.0, k, strength);
         rough = rough - stain * 0.1;
     } else {
         // paint: scuffed, and worn through to the dark surface underneath in patches
-        let wear = fbm(uvm, 2.5, 4, footprint) + grain * 0.5;
-        let worn = smoothstep(0.18, 0.42, wear) * keep(1.0, footprint);
+        // in chips and scrapes no bigger than a hand, more of them in some places than others
+        let wear = fbm(uvm, 0.22, 3, footprint) + broad * 0.35;
+        let worn = smoothstep(0.16, 0.34, wear) * keep(0.12, footprint);
         let under = vec3<f32>(0.035, 0.035, 0.037);
         let scuff = 1.0 + broad * 0.12 + grain * 0.10;
         color = mix(base * scuff, under, worn * 0.75 * strength);

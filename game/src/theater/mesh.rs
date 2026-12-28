@@ -22,6 +22,8 @@ pub struct TileMeshData {
     pub radius: f64,
     /// 0 flat .. 1 vertical at each grid vertex.
     slopes: Vec<f32>,
+    /// Height (m) at each grid vertex.
+    heights: Vec<f32>,
 }
 
 impl TileMeshData {
@@ -29,6 +31,22 @@ impl TileMeshData {
     pub fn slope(&self, u: f64, v: f64) -> f64 {
         let at = |t: f64| ((t * (GRID - 1) as f64).round() as usize).min(GRID - 1);
         self.slopes[at(v) * GRID + at(u)] as f64
+    }
+
+    /// Height (m) of the mesh itself at a point in the tile's 0..1 space: things standing on it neither float nor sink.
+    pub fn height(&self, u: f64, v: f64) -> f64 {
+        let (x, y) = (u * (GRID - 1) as f64, v * (GRID - 1) as f64);
+        let (i, j) = ((x as usize).min(GRID - 2), (y as usize).min(GRID - 2));
+        let (s, t) = (x - i as f64, y - j as f64);
+        let at = |i: usize, j: usize| self.heights[j * GRID + i] as f64;
+        // each square is split from its south-west corner to its north-east one
+        if s + t <= 1.0 {
+            let o = at(i, j);
+            o + (at(i + 1, j) - o) * s + (at(i, j + 1) - o) * t
+        } else {
+            let o = at(i + 1, j + 1);
+            o + (at(i, j + 1) - o) * (1.0 - s) + (at(i + 1, j) - o) * (1.0 - t)
+        }
     }
 }
 
@@ -62,6 +80,7 @@ pub fn build(key: TileKey, height: impl Fn(f64, f64) -> f64) -> TileMeshData {
         center,
         radius: 0.0,
         slopes: Vec::with_capacity(n_main),
+        heights: Vec::with_capacity(n_main),
     };
 
     for j in 0..GRID {
@@ -79,6 +98,7 @@ pub fn build(key: TileKey, height: impl Fn(f64, f64) -> f64) -> TileMeshData {
             let (e, n, up) = geo::enu(lat, lon);
             let nrm = (up - e * dx - n * dy).normalize();
             out.slopes.push((1.0 - nrm.dot(up)) as f32);
+            out.heights.push(h as f32);
 
             let p = geo::to_ecef(lat, lon, h) - center;
             out.radius = out.radius.max(p.length());
@@ -147,6 +167,20 @@ mod tests {
         assert!(DVec3::from(m.normals[0].map(|v| v as f64)).dot(up) > 0.9999);
         assert!(m.slope(0.5, 0.5) < 1e-6);
         assert!(m.indices.iter().all(|&i| (i as usize) < m.positions.len()));
+    }
+
+    #[test]
+    fn height_is_the_surface_drawn() {
+        let k = TileKey::containing(0.3, -150.2, 14);
+        let b = k.bounds();
+        let step = k.size_deg() / (GRID - 1) as f64;
+        // a saddle: the two ways of splitting a square give different heights in the middle
+        let m = build(k, |lat, lon| 50.0 * ((b.n - lat) / step) * ((lon - b.w) / step));
+        assert!((m.height(0.0, 0.0)).abs() < 1e-3);
+        assert!((m.height(1.0, 1.0) - 50.0 * 64.0 * 64.0).abs() < 1.0);
+        // the first square's corners are 0, 0, 0 and 50, and its middle lies on the edge between the two zeros
+        assert!(m.height(0.5 / 64.0, 0.5 / 64.0).abs() < 0.01);
+        assert!((m.height(0.75 / 64.0, 0.75 / 64.0) - 25.0).abs() < 0.01);
     }
 
     #[test]

@@ -17,9 +17,12 @@ const STRAIT_FADE: f64 = 10.0;
 const KM_LON: f64 = 111.319_49;
 const KM_LAT: f64 = 110.574_28;
 
-/// Ground within this distance of an airfield (km) is flat at field elevation, blending out to `SITE_BLEND`.
-const SITE_FLAT: f64 = 2.5;
-const SITE_BLEND: f64 = 5.0;
+/// An airfield's level ground blends into the country around it over this many km.
+const SITE_BLEND: f64 = 2.6;
+/// Woods and fields stop this far (km) from an airfield's level ground, thinning out over `CLEAR_FADE`.
+const CLEAR_FADE: f64 = 0.45;
+/// Trees stand on a grid this many km apart, each moved about inside its own square.
+pub const TREE_GAP: f64 = 0.026;
 /// Valleys are cut along runway centrelines out to about here (km), so mountain fields have clear approaches.
 const APPROACH: f64 = 40.0;
 
@@ -42,6 +45,8 @@ pub struct Site {
     pub elev: f64,
     /// Runway heading, degrees true.
     pub heading: f64,
+    /// How far the level ground reaches from the middle, km: along the runway and to each side.
+    pub reach: (f64, f64),
 }
 
 /// What a map character stands for. `land` runs from -1 (deep sea) through 0 (the waterline) to 1 (inland).
@@ -155,6 +160,11 @@ fn hash(i: i64, j: i64, seed: u32) -> u32 {
     h ^ (h >> 15)
 }
 
+/// A hash as a number 0..1.
+fn unit(h: u32) -> f64 {
+    h as f64 / u32::MAX as f64
+}
+
 /// Gradient noise, about -1..1. (Interpolating plain random values instead gives boxy ridges.)
 fn noise(x: f64, y: f64, seed: u32) -> f64 {
     const D: f64 = std::f64::consts::FRAC_1_SQRT_2;
@@ -209,6 +219,11 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
 }
 
+/// Height above which snow lies, m: lower in the north.
+fn snow_line(y: f64) -> f64 {
+    1000.0 + y * 1.3
+}
+
 /* ---------- the world ---------- */
 
 /// The natural ground at a point, before airfields level it.
@@ -220,6 +235,38 @@ pub struct Ground {
     land: f64,
     forest: f64,
     desert: f64,
+    /// 1 on an airfield, where nothing grows, to 0 outside it.
+    clear: f64,
+    /// 1 in the belt around an airfield where more woods grow, so its horizon isn't bare.
+    belt: f64,
+}
+
+/// What covers the ground: all 0 is open grass.
+#[derive(Clone, Copy, Debug, Default)]
+struct Cover {
+    woods: f64,
+    farm: f64,
+    /// Broad and fine variation, 0..1.
+    broad: f64,
+    fine: f64,
+}
+
+/// One field of a patchwork: a number that picks its crop, and how far inside its hedges a point is, m.
+struct Field {
+    crop: u32,
+    inside: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tree {
+    /// Map position, km.
+    pub x: f64,
+    pub y: f64,
+    /// Height, m.
+    pub tall: f64,
+    pub conifer: bool,
+    /// 0..1, for a little difference in colour and shape.
+    pub vary: f64,
 }
 
 pub struct World {
@@ -269,20 +316,30 @@ impl World {
     pub fn ground(&self, x: f64, y: f64) -> Ground {
         let mut c = self.cell(x, y);
         // how much each airfield near here levels the ground, and the ceiling its approaches put on it
-        let (mut level, mut elev, mut ceiling) = (0.0, 0.0, f64::MAX);
+        let (mut level, mut elev, mut ceiling, mut clear, mut belt) = (0.0, 0.0, f64::MAX, 0.0f64, 0.0f64);
         for (s, dx, dy) in &self.sites {
             let (ex, ey) = (x - s.x, y - s.y);
             if ex.abs() > APPROACH || ey.abs() > APPROACH {
                 continue;
             }
-            let w = 1.0 - smoothstep(SITE_FLAT, SITE_BLEND, (ex * ex + ey * ey).sqrt());
+            let along = (ex * dx + ey * dy).abs();
+            let across = (ex * dy - ey * dx).abs();
+            let outside = (along - s.reach.0).max(0.0).hypot((across - s.reach.1).max(0.0));
+            let w = 1.0 - smoothstep(0.0, SITE_BLEND, outside);
             if w > level {
                 (level, elev) = (w, s.elev);
             }
-            let along = (ex * dx + ey * dy).abs();
-            let across = (ex * dy - ey * dx).abs();
+            belt = belt.max(smoothstep(0.2, 0.7, outside) * (1.0 - smoothstep(2.0, 4.0, outside)));
+            if outside < CLEAR_FADE * 4.0 {
+                // a ragged edge: nobody mows to a ruler
+                let ragged = 1.0 + 0.9 * fbm(x / 0.6, y / 0.6, 3, 251);
+                clear = clear.max(1.0 - smoothstep(0.0, CLEAR_FADE, outside * ragged));
+            }
             // 25 m/km under the 52 m/km glide path, steepening once an arrival would still be level
-            let rise = (along - 2.0).max(0.0) * 25.0 + (along - 18.0).max(0.0) * 150.0 + (across - 1.5).max(0.0) * 260.0;
+            let rise = (along - 2.0).max(0.0) * 25.0 + (along - 18.0).max(0.0) * 150.0 + {
+                let side = (across - 1.4).max(0.0);
+                side * side / (side + 0.7) * 260.0 // easing in, so no crease shows beside the field
+            };
             ceiling = ceiling.min(s.elev + rise);
         }
         c.land = lerp(c.land, c.land.max(0.8), level);
@@ -295,15 +352,52 @@ impl World {
                 let roll = 0.5 + 0.5 * fbm(x / 9.0, y / 9.0, 6, 41);
                 let ridge = if c.ridged > 0.0 { ridges(x / 12.0, y / 12.0, 6, 67) } else { 0.0 };
                 up = c.base + c.relief * lerp(roll, ridge, c.ridged.min(1.0));
+                // hills a couple of km across, crowded in some country and missing from other
+                let hilly = lerp(0.35, 1.0, smoothstep(-0.25, 0.3, fbm(x / 34.0, y / 34.0, 2, 131))) * smoothstep(5.0, 25.0, c.base);
+                if hilly > 0.0 {
+                    up += hilly * (60.0 + c.relief * 1.4).min(260.0) * smoothstep(-0.2, 0.6, fbm(x / 3.6, y / 3.6, 4, 151));
+                }
+                // valleys wind through all of it, wider between mountains, with a nearly flat floor
+                let line = fbm(x / 13.0, y / 13.0, 3, 173).abs();
+                let floor = 1.0 - smoothstep(0.012, 0.15 + 0.22 * c.ridged, line);
+                up = lerp(up, up.min(c.base * 0.55 + 0.06 * c.relief), floor * 0.92);
             }
             let natural = (c.land * 40.0).min(2.5) + smoothstep(0.0, 0.7, c.land) * up;
             lerp(natural.min(ceiling), elev, level)
         };
-        Ground { h, water, land: c.land, forest: c.forest * (1.0 - level), desert: c.desert }
+        Ground { h, water, land: c.land, forest: c.forest, desert: c.desert, clear, belt }
     }
 
-    /// Ground colour (sRGB) at a point; `slope` is 0 flat .. 1 vertical.
-    pub fn colour(&self, x: f64, y: f64, g: &Ground, slope: f64) -> [u8; 3] {
+    fn cover(&self, x: f64, y: f64, g: &Ground) -> Cover {
+        let broad = 0.5 + 0.5 * fbm(x / 2.3, y / 2.3, 4, 83);
+        let fine = 0.5 + 0.5 * fbm(x / 0.35, y / 0.35, 3, 97);
+        let wild = 1.0 - g.clear;
+        let inland = smoothstep(0.2, 0.5, g.land);
+        let dry = smoothstep(0.3, 0.7, g.desert + (broad - 0.5) * 0.4);
+        let woods = smoothstep(0.45, 0.58, g.forest * 0.75 + (broad - 0.5) * 0.9 + (fine - 0.5) * 0.4 + 0.15 + 0.13 * g.belt) * wild * inland * (1.0 - dry);
+        let tilled = smoothstep(-0.12, 0.05, fbm(x / 12.0, y / 12.0, 3, 191)) * (1.0 - smoothstep(0.35, 0.6, g.forest)) * (1.0 - smoothstep(260.0, 340.0, g.h));
+        Cover { woods, farm: tilled * wild * inland * (1.0 - dry) * (1.0 - woods), broad, fine }
+    }
+
+    /// The field a point is in. Fields line up within a parish about 3 km across, each parish its own way.
+    fn field(x: f64, y: f64) -> Field {
+        const PARISH: f64 = 3.0;
+        // bend the parish borders so they don't read as a grid
+        let (px, py) = (x + 0.5 * noise(x / 2.0, y / 2.0, 211), y + 0.5 * noise(x / 2.0, y / 2.0, 223));
+        let (i, j) = ((px / PARISH).floor() as i64, (py / PARISH).floor() as i64);
+        let h = hash(i, j, 227);
+        let (sin, cos) = (unit(h) * std::f64::consts::PI).sin_cos();
+        let (u, v) = (x * cos + y * sin, y * cos - x * sin);
+        let (long, wide) = (0.34 + 0.30 * unit(hash(i, j, 229)), 0.17 + 0.13 * unit(hash(i, j, 233)));
+        let row = (v / wide).floor();
+        let u = u / long + unit(hash(row as i64, h as i64, 239)); // rows don't line up with each other
+        let (fu, fv) = (u - u.floor(), v / wide - row);
+        Field { crop: hash(u.floor() as i64, row as i64, h), inside: (fu.min(1.0 - fu) * long).min(fv.min(1.0 - fv) * wide) * 1000.0 }
+    }
+
+    /// Ground colour (sRGB) at a point; `slope` is 0 flat .. 1 vertical. `texel` is how many metres one pixel of the
+    /// picture covers: what is too small to show in it is left out instead of turning to speckle.
+    pub fn colour(&self, x: f64, y: f64, g: &Ground, slope: f64, texel: f64) -> [u8; 3] {
         type C = [f64; 3];
         let mix = |a: C, b: C, t: f64| [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
         let c: C = if g.water {
@@ -312,21 +406,70 @@ impl World {
             let c = mix([36.0, 88.0, 104.0], deep, smoothstep(-0.12, -0.7, g.land));
             mix([92.0, 158.0, 150.0], c, smoothstep(0.0, -0.12, g.land))
         } else {
-            let broad = 0.5 + 0.5 * fbm(x / 2.3, y / 2.3, 4, 83);
-            let fine = 0.5 + 0.5 * fbm(x / 0.35, y / 0.35, 3, 97);
-            let grass = mix([98.0, 112.0, 62.0], [142.0, 140.0, 86.0], broad);
-            let trees = mix([44.0, 66.0, 38.0], [62.0, 84.0, 46.0], fine);
+            let k = self.cover(x, y, g);
+            let (broad, fine) = (k.broad, k.fine);
+            // lush in the hollows and where the ground is damp, dry on the rises
+            let grass = mix([84.0, 104.0, 54.0], [136.0, 134.0, 82.0], (broad * 0.8 + fine * 0.35 - 0.08).clamp(0.0, 1.0));
+            // a mown airfield is an even green
+            let grass = mix(grass, mix([92.0, 110.0, 58.0], [118.0, 124.0, 72.0], 0.6 * fine + 0.4 * broad), g.clear * 0.8);
+            let mut c = grass;
+            let seen = 1.0 - smoothstep(60.0, 170.0, texel);
+            if k.farm > 0.0 && seen > 0.0 {
+                const CROPS: [[f64; 3]; 8] = [
+                    [96.0, 122.0, 58.0],
+                    [122.0, 136.0, 72.0],
+                    [176.0, 160.0, 96.0],
+                    [150.0, 142.0, 84.0],
+                    [122.0, 98.0, 70.0],
+                    [84.0, 108.0, 52.0],
+                    [140.0, 118.0, 82.0],
+                    [108.0, 126.0, 66.0],
+                ];
+                let f = Self::field(x, y);
+                let crop = mix(CROPS[(f.crop >> 29) as usize], grass, 0.25 + 0.2 * fine);
+                let hedge = (1.0 - smoothstep(4.0, 10.0, f.inside)) * (1.0 - smoothstep(12.0, 40.0, texel));
+                c = mix(c, mix(crop, [66.0, 82.0, 44.0], hedge * 0.8), k.farm * seen);
+            }
+            let trees = mix([40.0, 60.0, 34.0], [58.0, 80.0, 44.0], fine);
+            c = mix(c, trees, k.woods);
             let sand = mix([200.0, 168.0, 118.0], [218.0, 190.0, 140.0], broad);
-            let mut c = mix(grass, trees, smoothstep(0.45, 0.62, g.forest * 0.75 + (broad - 0.5) * 0.7 + (fine - 0.5) * 0.25));
             c = mix(c, sand, smoothstep(0.3, 0.7, g.desert + (broad - 0.5) * 0.4));
             let rock = mix([104.0, 98.0, 90.0], [134.0, 126.0, 114.0], fine);
             c = mix(c, rock, smoothstep(0.10, 0.28, slope + smoothstep(900.0, 1700.0, g.h) * 0.16));
-            // snow lies lower in the north and slides off steep faces
-            let snow_line = 1000.0 + y * 1.3 + (broad - 0.5) * 300.0;
-            c = mix(c, [236.0, 240.0, 245.0], smoothstep(snow_line, snow_line + 180.0, g.h) * (1.0 - smoothstep(0.25, 0.5, slope)));
+            // snow slides off steep faces
+            let line = snow_line(y) + (broad - 0.5) * 300.0;
+            c = mix(c, [236.0, 240.0, 245.0], smoothstep(line, line + 180.0, g.h) * (1.0 - smoothstep(0.25, 0.5, slope)));
             mix([206.0, 192.0, 152.0], c, smoothstep(0.05, 0.16, g.land))
         };
         c.map(|v| v.round().clamp(0.0, 255.0) as u8)
+    }
+
+    /// The tree in square (`i`, `j`) of the tree grid, if one grows there: thick in the woods, along hedges, and here
+    /// and there in the open. Whoever plants it still has to keep it off steep ground.
+    pub fn tree(&self, i: i64, j: i64) -> Option<Tree> {
+        let h = hash(i, j, 307);
+        let x = (i as f64 + 0.15 + 0.7 * unit(h)) * TREE_GAP;
+        let y = (j as f64 + 0.15 + 0.7 * unit(hash(i, j, 311))) * TREE_GAP;
+        let g = self.ground(x, y);
+        let line = snow_line(y) - 150.0;
+        if g.water || g.land < 0.2 || g.h > line {
+            return None;
+        }
+        let k = self.cover(x, y, &g);
+        let mut often = k.woods * 0.95 + (0.006 + 0.09 * smoothstep(0.55, 0.8, k.fine)) * (1.0 - g.clear) * (1.0 - smoothstep(0.3, 0.6, g.desert));
+        if k.farm > 0.4 && Self::field(x, y).inside < 13.0 {
+            often = often.max(0.5);
+        }
+        often *= 1.0 - smoothstep(line - 200.0, line, g.h);
+        if unit(hash(i, j, 313)) >= often {
+            return None;
+        }
+        // firs in the north and up the mountains, broad crowns in the south and along the fields
+        let cold = (450.0 - y) / 500.0 + g.h / 700.0 + (k.broad - 0.5) * 1.6 + 0.1;
+        let vary = unit(hash(i, j, 317));
+        let conifer = unit(hash(i, j, 331)) < smoothstep(0.1, 0.9, cold) * k.woods.max(0.2);
+        let tall = if conifer { 13.0 + 11.0 * vary } else { 8.0 + 8.0 * vary };
+        Some(Tree { x, y, tall, conifer, vary: unit(hash(i, j, 337)) })
     }
 
     /// Whether a box of map (km) is certainly nothing but deep, even sea, so it needs no fine detail.
@@ -342,7 +485,10 @@ impl World {
         if touches && !self.strait.all_deep(x0 - sx - m.0, y0 - sy - m.1, x1 - sx + m.0, y1 - sy + m.1) {
             return false;
         }
-        self.sites.iter().all(|(s, ..)| s.x < x0 - SITE_BLEND || s.x > x1 + SITE_BLEND || s.y < y0 - SITE_BLEND || s.y > y1 + SITE_BLEND)
+        self.sites.iter().all(|(s, ..)| {
+            let m = SITE_BLEND + s.reach.0.hypot(s.reach.1);
+            s.x < x0 - m || s.x > x1 + m || s.y < y0 - m || s.y > y1 + m
+        })
     }
 }
 
@@ -383,7 +529,7 @@ mod tests {
 
     #[test]
     fn ground_is_continuous() {
-        let w = World::new(&[Site { x: 590.0, y: 370.0, elev: 900.0, heading: 180.0 }]);
+        let w = World::new(&[Site { x: 590.0, y: 370.0, elev: 900.0, heading: 180.0, reach: (1.7, 0.7) }]);
         for (x0, y0) in [(400.0, 400.0), (560.0, 370.0), (40.0, 420.0)] {
             let mut last = w.ground(x0, y0).h;
             for i in 1..4000 {
@@ -412,5 +558,41 @@ mod tests {
         }
         assert!(found > 100, "{found}");
         assert!(w.open_sea(-5000.0, 0.0, -4000.0, 800.0));
+    }
+
+    /// The share of tree squares around a point (km) that hold a tree.
+    fn wooded(w: &World, x: f64, y: f64) -> f64 {
+        let (i, j) = ((x / TREE_GAP) as i64, (y / TREE_GAP) as i64);
+        (0..60).flat_map(|a| (0..60).map(move |b| (a, b))).filter(|(a, b)| w.tree(i + a - 30, j + b - 30).is_some()).count() as f64 / 3600.0
+    }
+
+    #[test]
+    fn trees_keep_off_airfields_deserts_and_water() {
+        let site = Site { x: 250.0, y: 440.0, elev: 90.0, heading: 90.0, reach: (1.9, 0.9) };
+        let w = World::new(&[site]);
+        assert_eq!(wooded(&w, 250.0, 440.0), 0.0, "on the runway");
+        assert_eq!(wooded(&w, 512.0, 200.0), 0.0, "at sea");
+        assert!(wooded(&w, 330.0, 830.0) < 0.02, "in the desert");
+        assert_eq!(w.tree(9000, 16000), w.tree(9000, 16000));
+        let thick = (0..12).flat_map(|i| (0..12).map(move |j| (i, j))).map(|(i, j)| wooded(&w, 200.0 + i as f64 * 9.0, 380.0 + j as f64 * 9.0)).fold(0.0, f64::max);
+        assert!(thick > 0.7, "the thickest wood is {thick:.2} full");
+    }
+
+    #[test]
+    fn the_country_has_hills_and_valleys() {
+        let w = World::new(&[]);
+        // within 5 km of most inland places the ground rises and falls by a good deal more than a runway's length of grass
+        let (mut hilly, mut n) = (0, 0);
+        for i in 0..14 {
+            for j in 0..10 {
+                let (x, y) = (190.0 + i as f64 * 10.0, 390.0 + j as f64 * 10.0);
+                let hs: Vec<f64> = (0..121).map(|k| w.ground(x + (k % 11) as f64 - 5.0, y + (k / 11) as f64 - 5.0)).filter(|g| !g.water).map(|g| g.h).collect();
+                if hs.len() == 121 {
+                    n += 1;
+                    hilly += (hs.iter().fold(0.0, |a: f64, b| a.max(*b)) - hs.iter().fold(f64::MAX, |a, b| a.min(*b)) > 100.0) as i32;
+                }
+            }
+        }
+        assert!(n > 40 && hilly * 10 > n * 7, "{hilly} of {n}");
     }
 }
