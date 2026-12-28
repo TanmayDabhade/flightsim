@@ -17,6 +17,7 @@ mod geom;
 mod hud;
 mod input;
 mod jet;
+mod marks;
 mod menu;
 mod net;
 mod origin;
@@ -82,6 +83,7 @@ fn main() {
             jet::JetPlugin,
             viper::ViperPlugin,
             hud::HudPlugin,
+            marks::MarksPlugin,
             menu::MenuPlugin,
             efb::EfbPlugin,
             sound::SoundPlugin,

@@ -1,6 +1,9 @@
 //! The ground under the game: the world of map.rs cut into a quadtree of tiles, built on background threads around
-//! the camera and dropped behind it. Nothing is read from disk. A parent stays drawn until all four children are
-//! ready, and height questions go straight to the map, so physics never waits for a tile.
+//! the camera and dropped as it moves away. Nothing is read from disk. A parent stays drawn until all four children
+//! are ready, and height questions go straight to the map, so physics never waits for a tile.
+//!
+//! Which tiles are used depends on where the camera is, never on where it looks: turning the view changes nothing,
+//! so nothing can pop or flicker. (Bevy skips drawing the ones out of view.)
 
 pub mod key;
 pub mod map;
@@ -9,9 +12,8 @@ pub mod mesh;
 use std::sync::Arc;
 
 use bevy::asset::RenderAssetUsages;
-use bevy::camera::primitives::{Frustum, Sphere};
 use bevy::light::NotShadowCaster;
-use bevy::math::{DVec3, Vec3A};
+use bevy::math::DVec3;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
@@ -20,14 +22,20 @@ use bevy::tasks::{futures::check_ready, AsyncComputeTaskPool, Task};
 use crate::airports::{AirportSet, Airports};
 use crate::bases;
 use crate::camera::CameraView;
+use crate::game::{Game, World};
 use crate::geo;
-use crate::origin::{EcefAnchor, Focus, Frame, RenderOrigin};
+use crate::origin::{EcefAnchor, Focus, Frame};
 use crate::terrain::{self, DetailTextures, TerrainExt, TerrainMaterial};
 use key::TileKey;
 use map::World as Map;
 
 /// Split a tile once the camera is closer than this many tile widths.
 const SPLIT_AT: f64 = 1.5;
+/// Once split, a tile stays split until the camera is this much further away, so circling the jet near the limit
+/// doesn't switch it back and forth.
+const STAY_SPLIT: f64 = 1.15;
+/// Higher than any mountain, m: how far over the horizon ground can still be seen depends on it.
+const HIGHEST_M: f64 = 3500.0;
 /// Finest tiles: about 1.2 km across, a vertex every 19 m. Tiles of nothing but open sea stop much sooner.
 const MAX_LEVEL: u8 = 14;
 const SEA_LEVEL: u8 = 9;
@@ -35,7 +43,13 @@ const SEA_LEVEL: u8 = 9;
 const TEXELS: usize = 128;
 const MAX_IN_FLIGHT: usize = 16;
 const MAX_SPAWNS_PER_FRAME: usize = 3;
-const MAX_TILES: usize = 500;
+/// The same behind the loading screen, where a slow frame doesn't show.
+const MAX_SPAWNS_LOADING: usize = 16;
+/// About 520 are in use at a time; the rest are kept in case we come back.
+const MAX_TILES: usize = 900;
+/// Frames a new tile waits before it may be drawn. Bevy uploads a material a frame late when it gets to it before
+/// its textures; drawn at once, the tile would be a hole for that frame, as its parent is already hidden.
+const UPLOAD_FRAMES: u64 = 2;
 
 struct Loaded {
     mesh: mesh::TileMeshData,
@@ -47,6 +61,10 @@ struct Ready {
     entity: Entity,
     center: DVec3,
     radius: f64,
+    /// Whether it has finer tiles below it.
+    splits: bool,
+    /// The first frame it may be drawn.
+    from: u64,
 }
 
 enum Slot {
@@ -65,6 +83,7 @@ pub struct Ground {
     airports: Arc<AirportSet>,
     entries: HashMap<TileKey, Entry>,
     drawn: HashSet<TileKey>,
+    split: HashSet<TileKey>,
     frame: u64,
 }
 
@@ -86,12 +105,12 @@ fn has_children(map: &Map, k: TileKey) -> bool {
 
 impl Ground {
     fn new(map: Arc<Map>, airports: Arc<AirportSet>) -> Self {
-        Self { map, airports, entries: HashMap::default(), drawn: HashSet::default(), frame: 0 }
+        Self { map, airports, entries: HashMap::default(), drawn: HashSet::default(), split: HashSet::default(), frame: 0 }
     }
 
     fn ready(&self, k: TileKey) -> Option<&Ready> {
         match self.entries.get(&k) {
-            Some(Entry { slot: Slot::Ready(r), .. }) => Some(r),
+            Some(Entry { slot: Slot::Ready(r), .. }) if self.frame >= r.from => Some(r),
             _ => None,
         }
     }
@@ -104,8 +123,8 @@ impl Ground {
     /// Whether the finest tile under a point is loaded.
     pub fn sharp_at(&self, lat: f64, lon: f64) -> bool {
         let mut k = TileKey::containing(lat, lon, 0);
-        while self.ready(k).is_some() {
-            if !has_children(&self.map, k) {
+        while let Some(r) = self.ready(k) {
+            if !r.splits {
                 return true;
             }
             k = TileKey::containing(lat, lon, k.z + 1);
@@ -169,10 +188,14 @@ fn finish_loads(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
     detail: Res<DetailTextures>,
+    game: Res<Game>,
 ) {
+    let most = if matches!(game.world, World::Loading(_)) { MAX_SPAWNS_LOADING } else { MAX_SPAWNS_PER_FRAME };
+    let ground = &mut *ground;
+    let from = ground.frame + UPLOAD_FRAMES;
     let mut spawned = 0;
-    for entry in ground.entries.values_mut() {
-        if spawned >= MAX_SPAWNS_PER_FRAME {
+    for (key, entry) in ground.entries.iter_mut() {
+        if spawned >= most {
             break;
         }
         let Slot::Loading(task) = &mut entry.slot else { continue };
@@ -207,19 +230,31 @@ fn finish_loads(
                 NotShadowCaster,
             ))
             .id();
-        entry.slot = Slot::Ready(Ready { entity, center: m.center, radius: m.radius });
+        entry.slot = Slot::Ready(Ready { entity, center: m.center, radius: m.radius, splits: has_children(&ground.map, *key), from });
     }
 }
 
 struct Walk<'a> {
     ground: &'a Ground,
-    origin: &'a RenderOrigin,
-    frustum: Option<&'a Frustum>,
     cam: DVec3,
+    /// How far away ground can still rise above the horizon, m.
+    horizon: f64,
     focus: (f64, f64),
     draw: Vec<TileKey>,
     touch: Vec<TileKey>,
     want: Vec<(TileKey, f64)>,
+    split: HashSet<TileKey>,
+}
+
+/// The farthest ground (m) that can show above the horizon from `h` metres up.
+fn horizon_m(h: f64) -> f64 {
+    (2.0 * geo::A * h.max(1.0)).sqrt() + (2.0 * geo::A * HIGHEST_M).sqrt()
+}
+
+/// Whether to use the four finer tiles instead of one `size` metres wide whose nearest ground is `d` metres away.
+fn close_enough(d: f64, size: f64, horizon: f64, was_split: bool) -> bool {
+    let keep = if was_split { STAY_SPLIT } else { 1.0 };
+    d < size * SPLIT_AT * keep && d < horizon * keep
 }
 
 impl Walk<'_> {
@@ -229,7 +264,7 @@ impl Walk<'_> {
             self.want.push((k, 0.0));
             return;
         };
-        if self.should_split(k, t) && has_children(&self.ground.map, k) {
+        if t.splits && self.should_split(k, t) {
             let kids = k.children();
             let mut all = true;
             for c in kids {
@@ -241,6 +276,7 @@ impl Walk<'_> {
                 }
             }
             if all {
+                self.split.insert(k);
                 for c in kids {
                     self.visit(c);
                 }
@@ -255,49 +291,41 @@ impl Walk<'_> {
             return true; // always the sharpest ground under the jet
         }
         let d = (self.cam.distance(t.center) - t.radius).max(1.0);
-        if let Some(f) = self.frustum {
-            let c = self.origin.local(t.center);
-            if !f.intersects_sphere(&Sphere { center: Vec3A::from(c), radius: t.radius as f32 }, false) {
-                return false;
-            }
-        }
-        d < k.size_deg() * 111_132.0 * SPLIT_AT
+        close_enough(d, k.size_deg() * 111_132.0, self.horizon, self.ground.split.contains(&k))
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn select_tiles(
     mut commands: Commands,
     mut ground: ResMut<Ground>,
-    origin: Res<RenderOrigin>,
     view: Res<CameraView>,
     focus: Res<Focus>,
-    frusta: Query<&Frustum, With<Camera3d>>,
     mut vis: Query<&mut Visibility>,
-    game: Res<crate::game::Game>,
+    game: Res<Game>,
 ) {
-    if game.world == crate::game::World::Unloaded {
+    if game.world == World::Unloaded {
         return;
     }
     ground.frame += 1;
     let frame = ground.frame;
     let fg = geo::from_ecef(focus.0);
-    let (draw, touch, mut want) = {
+    let (draw, touch, mut want, split) = {
         let mut w = Walk {
             ground: &ground,
-            origin: &origin,
-            frustum: frusta.iter().next(),
             cam: view.ecef,
+            horizon: horizon_m(geo::from_ecef(view.ecef).h),
             focus: (fg.lat, fg.lon),
             draw: vec![],
             touch: vec![],
             want: vec![],
+            split: HashSet::default(),
         };
         for r in TileKey::ROOTS {
             w.visit(r);
         }
-        (w.draw, w.touch, w.want)
+        (w.draw, w.touch, w.want, w.split)
     };
+    ground.split = split;
 
     for k in &touch {
         if let Some(e) = ground.entries.get_mut(k) {
@@ -377,6 +405,28 @@ mod tests {
         assert_eq!(deepest(440.0, 414.0), MAX_LEVEL);
         assert_eq!(deepest(-3000.0, 400.0), SEA_LEVEL);
         assert!(deepest(512.0, 640.0) < MAX_LEVEL);
+    }
+
+    #[test]
+    fn a_split_tile_does_not_flicker_at_the_limit() {
+        let (size, far) = (1000.0, horizon_m(50.0));
+        assert!(close_enough(1499.0, size, far, false));
+        assert!(!close_enough(1501.0, size, far, false));
+        assert!(close_enough(1501.0, size, far, true), "stays split just past the limit");
+        assert!(!close_enough(1800.0, size, far, true));
+        assert!(!close_enough(400_000.0, 1.0e6, far, false), "over the horizon");
+        assert!(close_enough(400_000.0, 1.0e6, horizon_m(12_000.0), false), "seen from high up");
+    }
+
+    #[test]
+    fn a_new_tile_waits_for_its_upload() {
+        let mut g = Ground::new(Arc::new(Map::new(&[])), Arc::new(bases::airports()));
+        let k = TileKey::ROOTS[0];
+        let r = Ready { entity: Entity::PLACEHOLDER, center: DVec3::ZERO, radius: 1.0, splits: true, from: 2 };
+        g.entries.insert(k, Entry { slot: Slot::Ready(r), last_used: 0 });
+        assert!(g.ready(k).is_none());
+        g.frame = 2;
+        assert!(g.ready(k).is_some());
     }
 
     #[test]
