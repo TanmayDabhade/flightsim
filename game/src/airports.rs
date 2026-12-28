@@ -678,13 +678,12 @@ impl Put<'_> {
 
     fn disc(&self, b: &mut Buf, p: DVec2, r: f64, h: f64, c: [f32; 4]) {
         let n = self.up(p);
-        // across-lane coordinate runs from 0 at the middle to 1 at the rim, matching the bands it joins
-        let mid = self.vert_lane(b, p, h, n, c, [0.0, 0.0]);
+        let mid = self.vert(b, p, h, n, c);
         let k = 10;
         let first = b.pos.len() as u32;
         for i in 0..k {
             let a = std::f64::consts::TAU * i as f64 / k as f64;
-            self.vert_lane(b, p + DVec2::new(a.cos(), a.sin()) * r, h, n, c, [0.0, 1.0]);
+            self.vert(b, p + DVec2::new(a.cos(), a.sin()) * r, h, n, c);
         }
         for i in 0..k {
             b.idx.extend_from_slice(&[mid, first + i, first + (i + 1) % k]);
@@ -803,14 +802,17 @@ fn build(ap: &Airport) -> Meshes {
     for a in &ap.aprons {
         put.poly(&mut m.concrete, a, APRON_H, rgb(0.50, 0.50, 0.48));
     }
-    for t in &ap.taxiways {
+    for (i, t) in ap.taxiways.iter().enumerate() {
         let hw = t.width * 0.5;
+        // a few millimetres between taxiways, so where two cross one is plainly on top instead of both flickering
+        let h = TAXIWAY_H + 0.004 * (i % 8) as f64;
         for w in t.pts.windows(2) {
-            put.band(&mut m.asphalt, w[0], w[1], hw, TAXIWAY_H, taxi);
+            put.band(&mut m.asphalt, w[0], w[1], hw, h, taxi);
             put.band(&mut m.yellow, w[0], w[1], 0.3, TAXIWAY_H + PAINT_UP - 0.01, yellow);
         }
         for p in &t.pts {
-            put.disc(&mut m.asphalt, *p, hw, TAXIWAY_H, taxi);
+            // under the strips: it only fills the corners between them
+            put.disc(&mut m.asphalt, *p, hw, TAXIWAY_H - 0.01, taxi);
         }
     }
 

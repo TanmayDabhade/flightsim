@@ -30,6 +30,47 @@ fn lum(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+// Detail coordinates repeat every PERIOD metres (mesh.rs). Turning a texture by whole numbers of repeats across and
+// down that period keeps it seamless there: each layer is (repeats east, repeats south), at any angle that gives.
+const PERIOD: f32 = 4096.0;
+const LAY1: vec2<f32> = vec2<f32>(1003.0, 207.0); // 4 m
+const LAY2: vec2<f32> = vec2<f32>(269.0, -251.0); // 11 m
+const LAY3: vec2<f32> = vec2<f32>(41.0, 67.0); // 52 m
+
+fn laid(uvm: vec2<f32>, lay: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(uvm.x * lay.x - uvm.y * lay.y, uvm.x * lay.y + uvm.y * lay.x) / PERIOD;
+}
+
+// The sideways lean (east, north) of a normal read through `laid`, turned back to the ground and scaled by `k`.
+fn laid_normal(n: vec3<f32>, lay: vec2<f32>, k: f32) -> vec2<f32> {
+    let d = lay / length(lay);
+    let s = n.xy / max(n.z, 0.3) * k;
+    return vec2<f32>(s.x * d.x - s.y * d.y, s.x * d.y + s.y * d.x);
+}
+
+fn hash(i: vec2<i32>, seed: u32) -> f32 {
+    var h = (bitcast<u32>(i.x) * 0x8da6b343u) ^ (bitcast<u32>(i.y) * 0xd8163841u) ^ seed;
+    h = (h ^ (h >> 13u)) * 0x5bd1e995u;
+    h = h ^ (h >> 15u);
+    return f32(h) * (1.0 / 4294967295.0);
+}
+
+// Smooth noise, about -0.5..0.5, with blobs `size` metres across (a power of two, so it repeats with PERIOD), gone
+// once they are too small for a pixel `foot` metres wide.
+fn patches(uvm: vec2<f32>, size: f32, foot: f32) -> f32 {
+    let p = uvm / size;
+    let wrap = i32(PERIOD / size) - 1;
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let seed = u32(size) * 0x9e3779b1u;
+    let a = hash(i & vec2<i32>(wrap), seed);
+    let b = hash((i + vec2<i32>(1, 0)) & vec2<i32>(wrap), seed);
+    let c = hash((i + vec2<i32>(0, 1)) & vec2<i32>(wrap), seed);
+    let d = hash((i + vec2<i32>(1, 1)) & vec2<i32>(wrap), seed);
+    return (mix(mix(a, b, u.x), mix(c, d, u.x), u.y) - 0.5) * smoothstep(1.5, 4.0, size / max(foot, 1e-4));
+}
+
 // One layer of ripples: the generated normal map, repeating every `period` metres (a power of two, so it lines
 // up across tiles) and drifting with `drift` (tile lengths per second). Returns the slope (d/deast, d/dsouth)
 // scaled by `k` in xy, and in z the slope variance the mip chain averaged away (a shortened normal), which
@@ -55,19 +96,34 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let uvm = in.uv_b; // metres: u east, v south
 
     // detail (sampled unconditionally: texture sampling needs uniform control flow)
-    let fade = (1.0 - smoothstep(params.detail.y, params.detail.z, dist)) * params.detail.x;
+    let near = params.detail.x;
+    let fade = (1.0 - smoothstep(params.detail.y, params.detail.z, dist)) * near;
     let rock_w = smoothstep(0.22, 0.42, 1.0 - clamp(n0.y, 0.0, 1.0));
-    let g1 = textureSample(ground_tex, ground_smp, uvm / params.scales.x).rgb;
-    let g2 = textureSample(ground_tex, ground_smp, uvm / params.scales.y + vec2(0.37, 0.61)).rgb;
-    let r1 = textureSample(rock_tex, rock_smp, uvm / params.scales.z).rgb;
-    let g_mod = (lum(g1) / params.means.x) * mix(1.0, lum(g2) / params.means.x, 0.5);
-    let r_mod = lum(r1) / params.means.y;
-    let m = clamp(mix(g_mod, r_mod, rock_w), 0.3, 2.2);
-    var color = base * mix(1.0, m, fade);
+    // three layers of ground, each handing over to the next before its repeats start to show
+    let f1 = 1.0 - smoothstep(25.0, 160.0, dist);
+    let f2 = 1.0 - smoothstep(120.0, 700.0, dist);
+    let g1 = lum(textureSample(ground_tex, ground_smp, laid(uvm, LAY1)).rgb) / params.means.x;
+    let g2 = lum(textureSample(ground_tex, ground_smp, laid(uvm, LAY2)).rgb) / params.means.x;
+    let g3 = lum(textureSample(ground_tex, ground_smp, laid(uvm, LAY3)).rgb) / params.means.x;
+    let r1 = lum(textureSample(rock_tex, rock_smp, uvm / params.scales.x).rgb) / params.means.y;
+    // tufts, patches and swathes that never repeat within the period
+    let foot = max(length(dpdx(uvm)), length(dpdy(uvm)));
+    let p8 = patches(uvm, 8.0, foot);
+    let p32 = patches(uvm, 32.0, foot);
+    let p128 = patches(uvm, 128.0, foot);
+    let g_mod = mix(1.0, g1, 0.75 * f1) * mix(1.0, g2, 0.65 * f2) * mix(1.0, g3, 0.45)
+        * (1.0 + 0.30 * p8 + 0.34 * p32 + 0.26 * p128);
+    let m = clamp(mix(g_mod, r1 * (1.0 + 0.3 * p32), rock_w), 0.35, 2.0);
+    // some patches dry to straw, others stay lush; only where the ground is green to begin with
+    let green = clamp((base.g - max(base.r, base.b)) * 14.0 + 0.35, 0.0, 1.0) * (1.0 - rock_w);
+    let dry = clamp(p32 * 0.9 + p128 * 0.8 + (g2 - 1.0) * 0.35 * f2, -1.0, 1.0) * green * fade;
+    let tint = mix(vec3<f32>(1.0), select(vec3<f32>(0.80, 1.04, 0.72), vec3<f32>(1.30, 1.10, 0.86), dry > 0.0), abs(dry));
+    var color = base * tint * mix(1.0, m, fade);
 
-    let gn = textureSample(ground_n_tex, ground_n_smp, uvm / params.scales.x).xyz * 2.0 - 1.0;
-    let rn = textureSample(rock_n_tex, rock_n_smp, uvm / params.scales.z).xyz * 2.0 - 1.0;
-    let dn = normalize(mix(gn, rn, rock_w));
+    let gn = laid_normal(textureSample(ground_n_tex, ground_n_smp, laid(uvm, LAY1)).xyz * 2.0 - 1.0, LAY1, f1)
+        + laid_normal(textureSample(ground_n_tex, ground_n_smp, laid(uvm, LAY2)).xyz * 2.0 - 1.0, LAY2, f2);
+    let rn = textureSample(rock_n_tex, rock_n_smp, uvm / params.scales.x).xyz * 2.0 - 1.0;
+    let dn = normalize(mix(vec3<f32>(gn, 1.0), rn, rock_w));
     let nd = normalize(t * dn.x + b * dn.y + n0 * dn.z);
     var n = normalize(mix(pbr_input.N, nd, fade));
 

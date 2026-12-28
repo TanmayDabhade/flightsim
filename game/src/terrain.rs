@@ -1,5 +1,6 @@
 //! Terrain material: the tile's colour picture as base colour, CC0 detail textures blended in near the camera
-//! (ground on gentle slopes, rock on steep ones), and a water surface wherever the tile's water mask says so.
+//! (ground on gentle slopes, rock on steep ones). The ground texture is laid three times at different sizes and
+//! angles with smooth noise over it, so its repeats never line up into stripes. A water surface wherever the tile's water mask says so.
 //! Water ripples come from a generated, mipmapped normal map sampled at three scales, so they filter cleanly
 //! with distance instead of aliasing into moiré the way analytic waves do.
 
@@ -18,7 +19,7 @@ pub struct TerrainParams {
     pub detail: Vec4,
     /// x/y: mean luminance of the ground and rock detail textures (so they modulate around 1).
     pub means: Vec4,
-    /// Repeat lengths in metres: x fine ground, y coarse ground, z rock. Each must divide DETAIL_PERIOD.
+    /// x: repeat length of the rock texture in metres; it must divide `DETAIL_PERIOD`. (The ground's are in the shader.)
     pub scales: Vec4,
 }
 
@@ -204,9 +205,9 @@ fn load_detail(images: &mut Assets<Image>) -> DetailTextures {
         rock_normal,
         water_normal,
         params: TerrainParams {
-            detail: Vec4::new(0.85, 150.0, 2500.0, 0.0),
+            detail: Vec4::new(0.9, 400.0, 5000.0, 0.0),
             means: Vec4::new(g_mean, r_mean, 0.0, 0.0),
-            scales: Vec4::new(4.0, 32.0, 8.0, 0.0),
+            scales: Vec4::new(8.0, 0.0, 0.0, 0.0),
         },
     }
 }

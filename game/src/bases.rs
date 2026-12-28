@@ -54,7 +54,7 @@ const BASES: [Base; 22] = [
 
 /// Where the ground has to make room for airfields.
 pub fn sites() -> Vec<Site> {
-    BASES.iter().map(|b| Site { x: b.x, y: b.y, elev: b.elev, heading: b.heading }).collect()
+    BASES.iter().map(|b| Site { x: b.x, y: b.y, elev: b.elev, heading: b.heading, reach: (b.length / 2000.0 + 0.45, 0.8) }).collect()
 }
 
 pub fn airports() -> AirportSet {
@@ -182,7 +182,7 @@ mod tests {
         for b in &BASES {
             let (sin, cos) = b.heading.to_radians().sin_cos();
             let ground = |s: f64, t: f64| world.ground(b.x + (sin * s + cos * t) / 1000.0, b.y - (cos * s - sin * t) / 1000.0);
-            for s in [-1500.0, 0.0, 1500.0] {
+            for s in [-b.length * 0.5, 0.0, b.length * 0.5] {
                 for t in [-450.0, 0.0, 450.0] {
                     let g = ground(s, t);
                     assert!(!g.water && (g.h - b.elev).abs() < 0.01, "{}: {:.1} m at {s}, {t}", b.ident, g.h);
