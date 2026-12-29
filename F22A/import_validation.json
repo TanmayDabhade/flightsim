@@ -1,0 +1,44 @@
+{
+  "glb": {
+    "mesh_objects": 44,
+    "bones": 44,
+    "animation_names": [
+      "Canopy_Open_F22A_Rig",
+      "Control_Surfaces_F22A_Rig",
+      "Gear_Retract_F22A_Rig",
+      "Main_Bay_Open_F22A_Rig",
+      "Nozzle_Vector_F22A_Rig",
+      "Refuel_Door_Open_F22A_Rig",
+      "Side_Bays_Open_F22A_Rig",
+      "Tailhook_Down_F22A_Rig"
+    ],
+    "import_succeeded": true,
+    "nose_wheel_centers_by_animation_frame": [
+      [
+        -5.389100074768066,
+        -2.64694151042022e-08,
+        0.3046027719974518
+      ],
+      [
+        -6.349623203277588,
+        -1.4667801195855645e-08,
+        2.2828197479248047
+      ]
+    ]
+  },
+  "fbx": {
+    "mesh_objects": 44,
+    "bones": 44,
+    "animation_names": [
+      "F22A_Rig|F22A_Rig|Canopy_Open",
+      "F22A_Rig|F22A_Rig|Control_Surfaces",
+      "F22A_Rig|F22A_Rig|Gear_Retract",
+      "F22A_Rig|F22A_Rig|Main_Bay_Open",
+      "F22A_Rig|F22A_Rig|Nozzle_Vector",
+      "F22A_Rig|F22A_Rig|Refuel_Door_Open",
+      "F22A_Rig|F22A_Rig|Side_Bays_Open",
+      "F22A_Rig|F22A_Rig|Tailhook_Down"
+    ],
+    "import_succeeded": true
+  }
+}

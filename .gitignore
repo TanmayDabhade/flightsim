@@ -5,3 +5,5 @@ src-tauri/gen/schemas
 .DS_Store
 game/target
 __pycache__
+debugging-screenshots
+
