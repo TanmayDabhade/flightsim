@@ -20,6 +20,7 @@ use crate::input::Controls;
 use crate::origin::Frame;
 use crate::sim::Sim;
 use crate::taxi::TaxiRoute;
+use crate::timing::Timing;
 use crate::theater::Ground;
 use crate::ui::{self, glass, text, Fonts, AMBER, DIM, INK, OK, WARN};
 
@@ -241,6 +242,7 @@ fn texts(
     controls: Res<Controls>,
     diag: Res<DiagnosticsStore>,
     rs: Option<Res<RenderScale>>,
+    timing: Res<Timing>,
     mut fields: Query<(&mut Text, &mut TextColor, &Field)>,
 ) {
     if game.screen == Screen::Menu {
@@ -292,7 +294,18 @@ fn texts(
             Field::Fuel => (format!("Fuel {}", aircraft::fuel_text(s.fuel)), None),
             Field::Fps => (
                 match &rs {
-                    Some(rs) => format!("{} · stick {:.0}% · {fps:.0} fps · {:.0}% res", ac.short, game.settings.sens * 100.0, rs.scale * 100.0),
+                    Some(rs) => {
+                        let t = timing.now;
+                        format!(
+                            "{} · stick {:.0}% · {fps:.0} fps · {:.0}% res · game {:.0} draw {:.0} wait {:.0} ms",
+                            ac.short,
+                            game.settings.sens * 100.0,
+                            rs.scale * 100.0,
+                            t.game,
+                            t.draw,
+                            t.wait
+                        )
+                    }
                     None => format!("{fps:.0} fps"),
                 },
                 None,

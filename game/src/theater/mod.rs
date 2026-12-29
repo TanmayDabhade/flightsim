@@ -8,6 +8,7 @@
 pub mod key;
 pub mod map;
 pub mod mesh;
+mod trees;
 
 use std::sync::Arc;
 
@@ -47,6 +48,9 @@ const MAX_SPAWNS_PER_FRAME: usize = 3;
 const MAX_SPAWNS_LOADING: usize = 16;
 /// About 520 are in use at a time; the rest are kept in case we come back.
 const MAX_TILES: usize = 900;
+/// The most tree corners kept, on tiles in use or not: about 125 MB. The thickest forest needs
+/// 1.8 million; over the limit, tiles no longer in use go before their turn.
+const MAX_TREE_VERTS: usize = 2_400_000;
 /// Frames a new tile waits before it may be drawn. Bevy uploads a material a frame late when it gets to it before
 /// its textures; drawn at once, the tile would be a hole for that frame, as its parent is already hidden.
 const UPLOAD_FRAMES: u64 = 2;
@@ -55,6 +59,7 @@ struct Loaded {
     mesh: mesh::TileMeshData,
     image: Image,
     water: Image,
+    trees: trees::TreeMesh,
 }
 
 struct Ready {
@@ -63,6 +68,7 @@ struct Ready {
     radius: f64,
     /// Whether it has finer tiles below it.
     splits: bool,
+    tree_verts: usize,
     /// The first frame it may be drawn.
     from: u64,
 }
@@ -172,24 +178,29 @@ fn load(k: TileKey, map: &Map, airports: &AirportSet) -> Loaded {
             let (lat, lon) = (b.n - (j as f64 + 0.5) * step, b.w + (i as f64 + 0.5) * step);
             let (x, y) = map::km_of(lat, lon);
             let g = map.ground(x, y);
-            let c = map.colour(x, y, &g, mesh.slope(i as f64 / TEXELS as f64, j as f64 / TEXELS as f64));
+            let c = map.colour(x, y, &g, mesh.slope(i as f64 / TEXELS as f64, j as f64 / TEXELS as f64), step * 111_132.0);
             rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
             water.push(if g.water { 255 } else { 0 });
         }
     }
     let n = TEXELS as u32;
-    Loaded { mesh, image: terrain::color_image(rgba, n, n, false), water: terrain::water_image(&water, TEXELS) }
+    let trees = trees::build(k, map, &mesh);
+    Loaded { mesh, image: terrain::color_image(rgba, n, n, false), water: terrain::water_image(&water, TEXELS), trees }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_loads(
     mut commands: Commands,
     mut ground: ResMut<Ground>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
+    mut plain: ResMut<Assets<StandardMaterial>>,
+    mut leaves: Local<Option<Handle<StandardMaterial>>>,
     detail: Res<DetailTextures>,
     game: Res<Game>,
 ) {
+    let leaves = leaves.get_or_insert_with(|| plain.add(StandardMaterial { perceptual_roughness: 1.0, reflectance: 0.1, ..default() }));
     let most = if matches!(game.world, World::Loading(_)) { MAX_SPAWNS_LOADING } else { MAX_SPAWNS_PER_FRAME };
     let ground = &mut *ground;
     let from = ground.frame + UPLOAD_FRAMES;
@@ -230,7 +241,18 @@ fn finish_loads(
                 NotShadowCaster,
             ))
             .id();
-        entry.slot = Slot::Ready(Ready { entity, center: m.center, radius: m.radius, splits: has_children(&ground.map, *key), from });
+        let t = loaded.trees;
+        let tree_verts = t.positions.len();
+        if tree_verts > 0 {
+            let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, t.positions);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, t.normals);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, t.colors);
+            mesh.insert_indices(Indices::U32(t.indices));
+            // on the tile's own axes, and shown, hidden and dropped with it
+            commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(leaves.clone()), Transform::default(), NotShadowCaster, ChildOf(entity)));
+        }
+        entry.slot = Slot::Ready(Ready { entity, center: m.center, radius: m.radius, splits: has_children(&ground.map, *key), tree_verts, from });
     }
 }
 
@@ -370,8 +392,9 @@ fn select_tiles(
 
     // evict: builds nobody wants any more, and the least recently used tiles once over budget
     ground.entries.retain(|_, e| matches!(e.slot, Slot::Ready(_)) || e.last_used + 120 >= frame);
-    let ready = ground.stats().0;
-    if ready > MAX_TILES {
+    let mut ready = ground.stats().0;
+    let mut tree_verts: usize = ground.entries.values().map(|e| if let Slot::Ready(r) = &e.slot { r.tree_verts } else { 0 }).sum();
+    if ready > MAX_TILES || tree_verts > MAX_TREE_VERTS {
         let mut old: Vec<(u64, TileKey)> = ground
             .entries
             .iter()
@@ -379,9 +402,15 @@ fn select_tiles(
             .map(|(k, e)| (e.last_used, *k))
             .collect();
         old.sort();
-        for (_, k) in old.into_iter().take(ready - MAX_TILES) {
+        for (_, k) in old {
+            let trees = ground.ready(k).map_or(0, |r| r.tree_verts);
+            if ready <= MAX_TILES && (trees == 0 || tree_verts <= MAX_TREE_VERTS) {
+                continue;
+            }
             if let Some(Entry { slot: Slot::Ready(r), .. }) = ground.entries.remove(&k) {
                 commands.entity(r.entity).despawn();
+                ready -= 1;
+                tree_verts -= r.tree_verts;
             }
         }
     }
@@ -422,7 +451,7 @@ mod tests {
     fn a_new_tile_waits_for_its_upload() {
         let mut g = Ground::new(Arc::new(Map::new(&[])), Arc::new(bases::airports()));
         let k = TileKey::ROOTS[0];
-        let r = Ready { entity: Entity::PLACEHOLDER, center: DVec3::ZERO, radius: 1.0, splits: true, from: 2 };
+        let r = Ready { entity: Entity::PLACEHOLDER, center: DVec3::ZERO, radius: 1.0, splits: true, tree_verts: 0, from: 2 };
         g.entries.insert(k, Entry { slot: Slot::Ready(r), last_used: 0 });
         assert!(g.ready(k).is_none());
         g.frame = 2;

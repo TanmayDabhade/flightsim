@@ -1,0 +1,21 @@
+{
+  "asset": "F-22A Raptor game asset",
+  "units": "meters",
+  "blender_axis": "-X forward, +Y right, +Z up",
+  "LOD0_triangles": 95271,
+  "mesh_objects": 44,
+  "bones": 44,
+  "material_count": 19,
+  "animations": [
+    "Canopy_Open",
+    "Control_Surfaces",
+    "Gear_Retract",
+    "Main_Bay_Open",
+    "Nozzle_Vector",
+    "Refuel_Door_Open",
+    "Side_Bays_Open",
+    "Tailhook_Down"
+  ],
+  "LOD1_triangles": 42904,
+  "LOD2_triangles": 17137
+}

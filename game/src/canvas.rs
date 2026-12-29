@@ -5,7 +5,7 @@
 use std::sync::{Arc, OnceLock};
 
 use bevy::asset::RenderAssetUsages;
-use bevy::math::Vec2;
+use bevy::math::{DVec2, Vec2};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::tasks::AsyncComputeTaskPool;
@@ -263,7 +263,7 @@ impl Basemap {
                     slope = 1.0 - 1.0 / (1.0 + dx * dx + dy * dy).sqrt();
                     light = (1.0 - (dx + dy) * 1.5).clamp(0.6, 1.3);
                 }
-                out.push(world.colour(kx, ky, &g, slope).map(|c| (c as f64 * light).min(255.0) as u8));
+                out.push(world.colour(kx, ky, &g, slope, BASEMAP_KM * 1000.0).map(|c| (c as f64 * light).min(255.0) as u8));
                 g = east;
             }
         }
@@ -278,10 +278,9 @@ impl Basemap {
         self.strips[y / STRIP].get().map_or(Self::BLANK, |s| s[(y % STRIP) * self.w + x])
     }
 
-    /// Colour at a point, smoothed between pixels; blank sea off the map.
+    /// Colour at a point of the map (km), smoothed between pixels; blank sea off the map.
     #[inline]
-    pub fn sample(&self, lat: f64, lon: f64) -> [u8; 3] {
-        let (x, y) = map::km_of(lat, lon);
+    fn sample(&self, x: f64, y: f64) -> [u8; 3] {
         let (x, y) = (x / BASEMAP_KM - 0.5, y / BASEMAP_KM - 0.5);
         let (i, j) = (x.floor(), y.floor());
         let (u, v) = ((x - i) as f32, (y - j) as f32);
@@ -295,14 +294,22 @@ impl Basemap {
     }
 }
 
-/// Fill a canvas with the basemap. `geo_at(x, y)` gives the (lat, lon) of a pixel centre; `dim` darkens it so
-/// symbols stand out.
+/// Fill a canvas with the basemap. `geo_at(x, y)` gives the (lat, lon) of a canvas point; `dim` darkens it so
+/// symbols stand out. Both maps are flat, so three corners place every pixel: asking `geo_at` for each one cost
+/// 6 ms a redraw on the radar.
 pub fn paint_basemap(cv: &mut Canvas, map: &Basemap, dim: f32, geo_at: impl Fn(f32, f32) -> (f64, f64)) {
     let k = dim.clamp(0.0, 1.0);
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    let km = |x: f32, y: f32| {
+        let (lat, lon) = geo_at(x, y);
+        DVec2::from(map::km_of(lat, lon))
+    };
+    let at = km(0.0, 0.0);
+    let (dx, dy) = ((km(w, 0.0) - at) / w as f64, (km(0.0, h) - at) / h as f64);
     for y in 0..cv.h {
         for x in 0..cv.w {
-            let (lat, lon) = geo_at(x as f32 + 0.5, y as f32 + 0.5);
-            let c = map.sample(lat, lon);
+            let p = at + dx * (x as f64 + 0.5) + dy * (y as f64 + 0.5);
+            let c = map.sample(p.x, p.y);
             cv.set(x, y, [(c[0] as f32 * k) as u8, (c[1] as f32 * k) as u8, (c[2] as f32 * k) as u8, 255]);
         }
     }
@@ -358,5 +365,32 @@ mod tests {
         cv.fill_poly(&[Vec2::new(2.0, 1.0), Vec2::new(6.0, 1.0), Vec2::new(6.0, 3.0), Vec2::new(2.0, 3.0)], [0, 0, 255, 255]);
         assert_eq!(cv.px[(2 * cv.w + 4) * 4 + 2], 255);
         assert_eq!(cv.px[(2 * cv.w + 8) * 4 + 2], 0);
+    }
+
+    #[test]
+    fn a_turned_map_lands_on_the_same_ground() {
+        // a basemap that changes colour everywhere, seen turned and off-centre as the radar does
+        let (w, h) = ((map::SIZE.0 / BASEMAP_KM) as usize, (map::SIZE.1 / BASEMAP_KM) as usize);
+        let strip = |s: usize| {
+            let rows = s * STRIP..((s + 1) * STRIP).min(h);
+            OnceLock::from(rows.flat_map(|y| (0..w).map(move |x| [(x * 7 % 256) as u8, (y * 5 % 256) as u8, ((x + y) % 256) as u8])).collect::<Vec<_>>())
+        };
+        let map = Basemap { w, h, strips: Arc::new((0..h.div_ceil(STRIP)).map(strip).collect()) };
+        let (lat, lon) = (map::CENTRE.0 + 1.0, map::CENTRE.1 - 2.0);
+        let (sin, cos) = 0.7f64.sin_cos();
+        let geo_at = |x: f32, y: f32| {
+            let (r, f) = ((x - 32.0) as f64 * 150.0, (32.0 - y) as f64 * 150.0);
+            crate::geo::add_en(lat, lon, DVec2::new(r * cos + f * sin, f * cos - r * sin))
+        };
+        let mut cv = Canvas::new(64, 48);
+        paint_basemap(&mut cv, &map, 1.0, geo_at);
+        for (x, y) in [(0, 0), (63, 0), (0, 47), (63, 47), (30, 20)] {
+            let (la, lo) = geo_at(x as f32 + 0.5, y as f32 + 0.5);
+            let (kx, ky) = map::km_of(la, lo);
+            let (want, i) = (map.sample(kx, ky), (y * 64 + x) * 4);
+            for k in 0..3 {
+                assert!(cv.px[i + k].abs_diff(want[k]) <= 1, "{x},{y}");
+            }
+        }
     }
 }

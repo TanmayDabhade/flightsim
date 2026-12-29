@@ -1,0 +1,121 @@
+{
+  "F22A_Collision.glb": {
+    "triangles": 60,
+    "degenerate_triangles": 0,
+    "meshes": 5,
+    "materials": 1,
+    "skins": 0,
+    "animations": [],
+    "mesh_position_bounds_min": [
+      -8.5,
+      -1.2999999523162842,
+      -2.5
+    ],
+    "mesh_position_bounds_max": [
+      8.5,
+      1.2999999523162842,
+      2.5
+    ],
+    "all_textures_embedded": true,
+    "finite_positions_normals_uvs": true,
+    "all_meshes_have_uvs": true,
+    "valid_index_ranges": true,
+    "normalized_skin_weights": true
+  },
+  "F22A_Raptor_LOD0.glb": {
+    "triangles": 95271,
+    "degenerate_triangles": 0,
+    "meshes": 44,
+    "materials": 19,
+    "skins": 1,
+    "animations": [
+      "Canopy_Open",
+      "Control_Surfaces",
+      "Gear_Retract",
+      "Main_Bay_Open",
+      "Nozzle_Vector",
+      "Refuel_Door_Open",
+      "Side_Bays_Open",
+      "Tailhook_Down"
+    ],
+    "mesh_position_bounds_min": [
+      -9.449999809265137,
+      0.0,
+      -6.78000020980835
+    ],
+    "mesh_position_bounds_max": [
+      9.449999809265137,
+      5.079999923706055,
+      6.78000020980835
+    ],
+    "all_textures_embedded": true,
+    "finite_positions_normals_uvs": true,
+    "all_meshes_have_uvs": true,
+    "valid_index_ranges": true,
+    "normalized_skin_weights": true
+  },
+  "F22A_Raptor_LOD1.glb": {
+    "triangles": 42904,
+    "degenerate_triangles": 0,
+    "meshes": 44,
+    "materials": 19,
+    "skins": 1,
+    "animations": [
+      "Canopy_Open",
+      "Control_Surfaces",
+      "Gear_Retract",
+      "Main_Bay_Open",
+      "Nozzle_Vector",
+      "Refuel_Door_Open",
+      "Side_Bays_Open",
+      "Tailhook_Down"
+    ],
+    "mesh_position_bounds_min": [
+      -9.450007438659668,
+      0.0,
+      -6.780000686645508
+    ],
+    "mesh_position_bounds_max": [
+      9.449999809265137,
+      5.079999923706055,
+      6.780000686645508
+    ],
+    "all_textures_embedded": true,
+    "finite_positions_normals_uvs": true,
+    "all_meshes_have_uvs": true,
+    "valid_index_ranges": true,
+    "normalized_skin_weights": true
+  },
+  "F22A_Raptor_LOD2.glb": {
+    "triangles": 17137,
+    "degenerate_triangles": 0,
+    "meshes": 44,
+    "materials": 19,
+    "skins": 1,
+    "animations": [
+      "Canopy_Open",
+      "Control_Surfaces",
+      "Gear_Retract",
+      "Main_Bay_Open",
+      "Nozzle_Vector",
+      "Refuel_Door_Open",
+      "Side_Bays_Open",
+      "Tailhook_Down"
+    ],
+    "mesh_position_bounds_min": [
+      -9.4500150680542,
+      -0.0018234412418678403,
+      -6.780004978179932
+    ],
+    "mesh_position_bounds_max": [
+      9.449999809265137,
+      5.079999923706055,
+      6.780004978179932
+    ],
+    "all_textures_embedded": true,
+    "finite_positions_normals_uvs": true,
+    "all_meshes_have_uvs": true,
+    "valid_index_ranges": true,
+    "normalized_skin_weights": true
+  }
+}

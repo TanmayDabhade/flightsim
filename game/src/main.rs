@@ -17,6 +17,7 @@ mod geom;
 mod hud;
 mod input;
 mod jet;
+mod layout;
 mod marks;
 mod menu;
 mod net;
@@ -30,6 +31,7 @@ mod sound;
 mod taxi;
 mod terrain;
 mod theater;
+mod timing;
 mod ui;
 mod viper;
 
@@ -88,6 +90,7 @@ fn main() {
             efb::EfbPlugin,
             sound::SoundPlugin,
             pacing::PacingPlugin,
+            timing::TimingPlugin,
             net::NetPlugin { args },
             boot::BootPlugin,
         ))
